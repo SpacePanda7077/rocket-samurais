@@ -80,7 +80,7 @@ export class Bot {
         y: number,
         options: BotOptions = {},
     ) {
-        const { personality = "rusher", ...playerOptions } = options;
+        const { personality = "balanced", ...playerOptions } = options;
         this.world = world;
         this.safe = { x, y };
         this.player = new Player(scene, world, glideRoadBuilder, x, y, {

@@ -5,12 +5,15 @@ type P = { x: number; y: number };
 type Locator = () => P | null;
 
 export interface GameCameraOptions {
-    /** Free space kept between a character and the edge of the screen (world pixels). */
-    padding?: number;
-    /** Normal zoom, used whenever everyone fits. */
-    maxZoom?: number;
-    /** The camera never zooms out further than this. */
-    minZoom?: number;
+    /**
+     * How many world pixels tall the screen shows at normal zoom. Smaller =
+     * bigger characters. Default: 420 on phones, 720 on desktop.
+     */
+    viewHeight?: number;
+    /** Furthest zoom out, as a fraction of normal zoom (0.75 = 25% smaller). */
+    minZoomRatio?: number;
+    /** Free space kept around characters, as a fraction of viewHeight. */
+    paddingRatio?: number;
     /** How fast the camera catches up, per second (higher = snappier). */
     smoothing?: number;
     /** The camera never shows anything outside this rectangle (when it fits). */
@@ -18,11 +21,11 @@ export interface GameCameraOptions {
 }
 
 /**
- * A camera that follows the main character, but never lets the other
- * characters leave the screen:
+ * A camera that follows the main character and keeps the others in view
+ * while they are close enough:
  *  - it centres on the main character,
  *  - slides over just enough to keep the others in view,
- *  - and zooms out when they are too far apart to fit at normal zoom.
+ *  - and zooms out, up to a limit, when they are far apart.
  *
  * Don't use camera.startFollow() or camera.setBounds() together with it:
  * pass `bounds` here instead (Phaser's own bounds fight with zooming out).
@@ -34,9 +37,9 @@ export interface GameCameraOptions {
  *   cam.update(dt);        // every frame, after world.step()
  */
 export class GameCamera {
-    padding: number;
-    maxZoom: number;
-    minZoom: number;
+    viewHeight: number;
+    minZoomRatio: number;
+    paddingRatio: number;
     smoothing: number;
     bounds?: { x: number; y: number; width: number; height: number };
 
@@ -53,9 +56,10 @@ export class GameCamera {
         private camera: Cameras.Scene2D.Camera,
         options: GameCameraOptions = {},
     ) {
-        this.padding = options.padding ?? 200;
-        this.maxZoom = options.maxZoom ?? 1;
-        this.minZoom = options.minZoom ?? 0.35;
+        const mobile = !camera.scene.sys.game.device.os.desktop;
+        this.viewHeight = options.viewHeight ?? (mobile ? 420 : 720);
+        this.minZoomRatio = options.minZoomRatio ?? (mobile ? 0.75 : 0.5);
+        this.paddingRatio = options.paddingRatio ?? (mobile ? 0.18 : 0.22);
         this.smoothing = options.smoothing ?? 6;
         this.bounds = options.bounds;
 
@@ -114,15 +118,18 @@ export class GameCamera {
         }
 
         // Zoom: normal, unless the box (plus padding) doesn't fit.
-        const pad = this.padding;
+        // Worked out every frame, so rotating or resizing just works.
+        const maxZoom = h / this.viewHeight;
+        const minZoom = maxZoom * this.minZoomRatio;
+        const pad = this.viewHeight * this.paddingRatio;
         const fit = Math.min(
             w / (maxX - minX + pad * 2),
             h / (maxY - minY + pad * 2),
         );
-        const targetZoom = PMath.Clamp(fit, this.minZoom, this.maxZoom);
+        const targetZoom = PMath.Clamp(fit, minZoom, maxZoom);
 
         // Centre: on the main character, pushed over just enough that the box
-        // stays inside the view. If it can't fit, centre on the box instead.
+        // stays inside the view. If it can't fit, stay on the main character.
         const halfW = Math.max(0, w / (2 * targetZoom) - pad);
         const halfH = Math.max(0, h / (2 * targetZoom) - pad);
         const boxCx = (minX + maxX) / 2;
@@ -134,8 +141,8 @@ export class GameCamera {
         const hiX = minX + halfW;
         const loY = maxY - halfH;
         const hiY = minY + halfH;
-        const targetX = loX <= hiX ? PMath.Clamp(baseX, loX, hiX) : boxCx;
-        const targetY = loY <= hiY ? PMath.Clamp(baseY, loY, hiY) : boxCy;
+        const targetX = loX <= hiX ? PMath.Clamp(baseX, loX, hiX) : baseX;
+        const targetY = loY <= hiY ? PMath.Clamp(baseY, loY, hiY) : baseY;
 
         // Ease towards it (frame-rate independent).
         if (instant) {

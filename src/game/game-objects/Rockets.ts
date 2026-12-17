@@ -92,6 +92,10 @@ export class RocketManager {
     private iceBuilder?: GlideRoadBuilder;
     private readonly notPassable = (c: Collider) =>
         !glidePassable.has(c.handle);
+    blast:
+        | Phaser.Sound.NoAudioSound
+        | Phaser.Sound.HTML5AudioSound
+        | Phaser.Sound.WebAudioSound;
 
     constructor(
         private scene: Scene,
@@ -137,6 +141,7 @@ export class RocketManager {
         assist = 1,
     ) {
         const rocket = this.spawn(from, angle, kind, owner);
+
         rocket.assist = assist;
         this.rockets.push(rocket);
 
@@ -259,6 +264,9 @@ export class RocketManager {
             sprite,
             alive: true,
         };
+        this.scene.sound.play(`rocket-blast-${PMath.Between(1, 3)}`, {
+            volume: 0.5,
+        });
         return rocket;
     }
 
@@ -353,6 +361,7 @@ export class RocketManager {
             r.pos.x += r.dir.x * tWorld;
             r.pos.y += r.dir.y * tWorld;
             this.explode(r);
+            this.scene.sound.play("explosion-1");
             return;
         }
 

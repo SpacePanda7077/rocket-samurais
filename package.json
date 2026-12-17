@@ -28,9 +28,12 @@
     },
     "dependencies": {
         "@dimforge/rapier2d-compat": "^0.21.0",
+        "@tailwindcss/vite": "^4.3.5",
+        "@uiw/react-color": "^2.10.10",
         "phaser": "4.3.0",
         "react": "^19.0.0",
         "react-dom": "^19.0.0",
+        "tailwindcss": "^4.3.5",
         "zustand": "^5.1.0"
     },
     "devDependencies": {
@@ -48,4 +51,3 @@
         "vite": "^6.3.1"
     }
 }
-

@@ -47,6 +47,8 @@ export class TutorialScene extends Scene {
     private guide!: TutorialGuide;
     private label!: GameObjects.Text;
     private touch = false;
+    /** Makes sure onTutorialComplete() runs only once. */
+    private completed = false;
 
     constructor() {
         super("tutorial");
@@ -55,6 +57,7 @@ export class TutorialScene extends Scene {
     async create() {
         this.world = undefined;
         this.step = 0;
+        this.completed = false;
         this.label = this.add
             .text(this.scale.width / 2, 60, "Loading...", {
                 fontFamily: "monospace",
@@ -112,8 +115,28 @@ export class TutorialScene extends Scene {
             .startFollow(this.player.body, true, 0.12, 0.12);
 
         this.buildLessons();
-        this.input.keyboard?.on("keydown-ENTER", () => this.step++);
+        // ENTER skips the current lesson (keyboard only).
+        this.input.keyboard?.on("keydown-ENTER", () => {
+            this.step++;
+            this.checkTutorialComplete();
+        });
         this.world = world; // ready: update() may run
+    }
+
+    /** Runs once, the moment the last lesson is finished (or skipped). */
+    private checkTutorialComplete() {
+        if (this.completed || this.step < this.lessons.length) return;
+        this.completed = true;
+        this.onTutorialComplete();
+    }
+
+    /** >>> Your function: the tutorial is over. <<< */
+    private onTutorialComplete() {
+        this.label.setText("You're ready!");
+        localStorage.setItem("first_user", "no");
+        // Examples:
+        this.scene.start("Menu");
+        // EventBus.emit("tutorial-complete");
     }
 
     private buildLessons() {
@@ -275,6 +298,7 @@ export class TutorialScene extends Scene {
             if (lesson.done()) {
                 this.guide.celebrate(this.player.physics.position);
                 this.step++;
+                this.checkTutorialComplete();
             }
         } else {
             this.label.setText("You're ready!");

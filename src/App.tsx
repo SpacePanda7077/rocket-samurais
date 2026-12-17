@@ -1,14 +1,19 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { IRefPhaserGame, PhaserGame } from "./PhaserGame";
-import * as Phaser from "phaser";
+import "./App.css";
+import Menu_Ui from "./components/Menu";
 
 function App() {
-    //  References to the PhaserGame component (game and scene are exposed)
     const phaserRef = useRef<IRefPhaserGame | null>(null);
+    const [sceneKey, setSceneKey] = useState<string | null>(null);
 
     return (
         <div id="app">
-            <PhaserGame ref={phaserRef} />
+            <PhaserGame
+                ref={phaserRef}
+                currentActiveScene={(scene) => setSceneKey(scene.scene.key)}
+            />
+            {sceneKey === "Menu" && <Menu_Ui />}
         </div>
     );
 }

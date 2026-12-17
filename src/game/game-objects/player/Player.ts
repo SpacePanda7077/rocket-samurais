@@ -8,6 +8,7 @@ import { ROCKETS } from "../Powerups";
 import type { PowerupDef, RoadKind, RocketKind } from "../Powerups";
 import type { FullInput } from "../Controls";
 import { MathHelper } from "../utils/Math-Helper";
+import { MobileControls } from "../MobileControls";
 
 type P = { x: number; y: number };
 
@@ -66,12 +67,12 @@ export class Player {
     private ownsRockets = true;
 
     // ---- booster energy ----
-    maxEnergy = 300;
-    energy = 300;
+    maxEnergy = 150;
+    energy = 150;
     /** Energy used per second while gliding. 100 / 40 = 2.5 s of glide from full. */
     drainPerSec = 40;
     /** Energy gained per second while not gliding. */
-    regenPerSec = 45;
+    regenPerSec = 25;
     /** Seconds after you stop gliding before the energy starts refilling. */
     regenDelay = 0.5;
     /** After running dry you must refill to this much before gliding again. */
@@ -107,7 +108,7 @@ export class Player {
     /** Seconds between normal rockets (other types scale from this). */
     fireCooldown = 0.6;
     /** How much of the rocket aim assist this character gets (1 = full, 0 = none). */
-    aimAssistScale = 0.7;
+    aimAssistScale = MobileControls.isTouchDevice() ? 0.8 : 0.6;
     private fireTimer = 0;
     /** Angle from the player to the mouse, in radians. */
     private aimAngle = 0;
@@ -130,6 +131,10 @@ export class Player {
     private aimUntil = 0;
     /** Last aim, as an offset from the player. */
     private lastAimPoint: P = { x: 0, y: 0 };
+    rail:
+        | Phaser.Sound.NoAudioSound
+        | Phaser.Sound.HTML5AudioSound
+        | Phaser.Sound.WebAudioSound;
 
     constructor(
         scene: Scene,
@@ -140,6 +145,9 @@ export class Player {
         options: PlayerOptions = {},
     ) {
         this.scene = scene;
+        if (!this.scene.sound.get("rail")) {
+            this.rail = this.scene.sound.add("rail");
+        }
         this.world = world;
         this.glideRoadBuilder = glideRoadBuilder;
         this.options = options;
@@ -154,7 +162,7 @@ export class Player {
             .add(0, 30, "rig")
             .setScale(0.3)
             .play("run")
-            .setTint(options?.color ?? 0xff0000);
+            .setTint(options?.color ?? 0xffffff);
 
         this.launcher = this.scene.add
             .rectangle(0, 0, 300, 50, 0xfff000)
@@ -607,6 +615,10 @@ export class Player {
                 position,
                 move_input.steer ?? move_input.mouse,
             );
+            if (this.rail && !this.rail.isPlaying) {
+                this.rail.play({ loop: true });
+            }
+
             const aim = { x: Math.cos(aim_angle), y: Math.sin(aim_angle) };
             if (!this.roadStarted) {
                 const p = this.physics.position;
@@ -645,6 +657,10 @@ export class Player {
             // Glide ended (released, or out of energy): the road keeps crumbling.
             this.glideRoadBuilder.beginDecay();
             this.roadStarted = false;
+        } else {
+            if (this.rail) {
+                this.rail.stop();
+            }
         }
 
         // Eats the road from the back (does nothing unless it is decaying).
