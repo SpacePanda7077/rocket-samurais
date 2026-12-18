@@ -285,6 +285,11 @@ export class TutorialScene extends Scene {
     update(_time: number, delta: number) {
         const world = this.world;
         if (!world) return;
+        // Keep the lesson text centred and wrapped when the screen resizes / rotates.
+        const w = this.scale.width;
+        if (this.label.x !== w / 2) {
+            this.label.setX(w / 2).setWordWrapWidth(w - 60);
+        }
         const dt = Math.min(delta / 1000, 1 / 30);
 
         const lesson = this.lessons[this.step];
