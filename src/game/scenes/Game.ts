@@ -12,6 +12,7 @@ import { GameCamera } from "../game-objects/GameCamera";
 import { PickupManager } from "../game-objects/Pickups";
 import { MobileControls } from "../game-objects/MobileControls";
 import { FullInput } from "../game-objects/Controls";
+import { MatchHud } from "../game-objects/MatchHud";
 import { Clouds, WarHaze } from "../game-objects/Environment";
 
 export class Game extends Scene {
@@ -22,6 +23,7 @@ export class Game extends Scene {
     rockets: RocketManager;
     bot: Bot;
     gameCamera: GameCamera;
+    hud: MatchHud;
     pickups: PickupManager;
     iceRails: GlideRoadBuilder;
     input_ctrl: { read(): FullInput };
@@ -85,6 +87,14 @@ export class Game extends Scene {
         this.debugger = new RapierDebugDrawer(this, this.world);
         this.debugger.setDepth(1000);
 
+        // Spawn points from the map: point-A / point-B are where the player and
+        // the bot start, and everyone can respawn at any of the points.
+        const spawns = map.points("spawn-points");
+        const named = (n: string) =>
+            spawns.find((p) => p.name.toLowerCase() === n.toLowerCase());
+        const startA = named("point-A") ?? spawns[0] ?? { x: 300, y: 100 };
+        const startB = named("point-B") ?? spawns[1] ?? { x: 900, y: 100 };
+
         const killY = map.heightInPixels + 200;
         // IMPORTANT: every character gets its OWN GlideRoadBuilder. A builder
         // has one "current" road, so sharing one makes the bot's glide cut
@@ -93,8 +103,8 @@ export class Game extends Scene {
             this,
             this.world,
             new GlideRoadBuilder(this, this.world),
-            300,
-            100,
+            startA.x,
+            startA.y,
             { rockets: this.rockets, killY, color: this.color },
         );
         this.input_ctrl = MobileControls.isTouchDevice()
@@ -104,25 +114,41 @@ export class Game extends Scene {
             this,
             this.world,
             new GlideRoadBuilder(this, this.world),
-            900,
-            100,
+            startB.x,
+            startB.y,
             { rockets: this.rockets, killY, personality: "balanced" },
         );
+        // Respawn at a random spawn point that is not right next to the other one.
+        const pickSpawn = (other: () => { x: number; y: number }) => () => {
+            if (spawns.length === 0) return startA;
+            const o = other();
+            const far = spawns.filter(
+                (p) => Math.hypot(p.x - o.x, p.y - o.y) > 400,
+            );
+            const pool = far.length > 0 ? far : spawns;
+            return pool[Math.floor(Math.random() * pool.length)];
+        };
+        this.player.respawnPoint = pickSpawn(
+            () => this.bot.player.physics.position,
+        );
+        this.bot.player.respawnPoint = pickSpawn(
+            () => this.player.physics.position,
+        );
+
+        // Timer, score and the winner / lose screen.
+        // A point goes to the other side every time someone dies.
+        this.hud = new MatchHud(this, {
+            seconds: 120,
+            onRestart: () => this.scene.restart({ color: this.color }),
+            onMenu: () => this.scene.start("Menu"),
+        });
+        this.player.onDeath = () => this.hud.addPoint("bot");
+        this.bot.player.onDeath = () => this.hud.addPoint("player");
 
         // Power-up orbs on the platforms (random type, they respawn).
         this.pickups = new PickupManager(this);
-        for (const [x, y] of [
-            [336, 476],
-            [384, 380],
-            [784, 316],
-            [1088, 412],
-            [896, 572],
-            [1376, 444],
-            [1360, 188],
-            [1472, 92],
-        ]) {
-            this.pickups.add(x, y);
-        }
+        // Power-up spots come from the "powerups" layer of the map.
+        for (const pt of map.points("powerups")) this.pickups.add(pt.x, pt.y);
 
         // Follows the player, but keeps the bot on screen (zooms out if needed).
         this.gameCamera = new GameCamera(this.cameras.main, {
@@ -141,13 +167,18 @@ export class Game extends Scene {
         );
         this.gameCamera.snap();
 
-        this.events.on("shutdown", () => {
-            this.world.free();
+        // once(): "on" would add another handler on every restart.
+        this.events.once("shutdown", () => {
+            this.sound.off("unlocked", startMusic);
+            this.sound.stopByKey("game-music");
+            this.world?.free();
         });
         EventBus.emit("current-scene-ready", this);
     }
     update(time: number, delta: number) {
         const dt = delta / 1000;
+        this.hud.update(dt);
+        if (this.hud.over) return; // match is over: freeze the game
         const input = this.input_ctrl.read();
         this.player.update(dt, input);
         this.bot.update(dt, this.player);
@@ -165,7 +196,7 @@ export class Game extends Scene {
                 cam.width / cam.zoom + 4,
                 cam.height / cam.zoom + 4,
             );
-        this.debugger.update();
+        // this.debugger.update();
         this.crosshair.setPosition(input.mouse.x, input.mouse.y);
         this.clouds.update(dt);
         this.haze.update(dt);

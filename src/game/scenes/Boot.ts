@@ -10,6 +10,7 @@ export class Boot extends Scene {
     preload() {
         this.load.setPath("assets");
         this.load.audio("game-music", "sounds/game-music.mp3");
+        this.load.audio("menu-music", "sounds/menu-music.mp3");
         this.load.audio("rocket-blast-1", "sounds/rocket-blast-1.mp3");
         this.load.audio("rocket-blast-2", "sounds/rocket-blast-2.mp3");
         this.load.audio("rocket-blast-3", "sounds/rocket-blast-3.mp3");

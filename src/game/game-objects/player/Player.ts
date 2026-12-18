@@ -91,6 +91,8 @@ export class Player {
     respawnDelay = 2;
     /** Called when this player dies. */
     onDeath?: () => void;
+    /** Where to come back after dying. Falls back to the starting point. */
+    respawnPoint?: () => P;
     /** Falling below this y kills the player. Infinity = never. */
     killY = Infinity;
     /** Damage per second while touching an enemy fire road. */
@@ -354,7 +356,8 @@ export class Player {
 
     respawn() {
         (this.physics.rigidBody as any).setEnabled?.(true);
-        this.physics.teleport(this.spawn.x, this.spawn.y);
+        const at = this.respawnPoint?.() ?? this.spawn;
+        this.physics.teleport(at.x, at.y);
         this.dead = false;
         this.health = this.maxHealth;
         this.healthRegenTimer = 0;

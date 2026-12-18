@@ -29,7 +29,7 @@ export class Menu extends Scene {
         const { width, height } = this.scale;
         const world = new World({ x: 0, y: 0 });
         const sky = this.add.sky("sunset").setDepth(-100);
-        this.clouds = new Clouds(this);
+        this.clouds = new Clouds(this, undefined, -99);
         //  this.weather = new Weather(this, "rain"); // or "rain"
         this.haze = new WarHaze(this, 0.8); // 0.5 = light, 1.5 = heavy
         sky.smoothness = 1;
@@ -89,6 +89,17 @@ export class Menu extends Scene {
         const point = map.getObjectLayer("pos")?.objects[0];
         console.log(point);
         make(point!.x! + r, point!.y! + 100, 0xffffff);
+        const startMusic = () => {
+            if (!this.sound.isPlaying("menu-music")) {
+                this.sound.play("menu-music", { loop: true });
+            }
+        };
+
+        if (this.sound.locked) {
+            this.sound.once("unlocked", startMusic);
+        } else {
+            startMusic();
+        }
 
         EventBus.on("change-color", (color: string) => {
             const number = color.replace("#", "0x");
@@ -101,7 +112,9 @@ export class Menu extends Scene {
         EventBus.on("play-single", () => {
             this.scene.start("Game", { color: this.color });
         });
-        this.events.on("shutdown", () => {
+        this.events.once("shutdown", () => {
+            this.sound.off("unlocked", startMusic); // the leftover listener
+            this.sound.stopByKey("menu-music");
             EventBus.removeAllListeners("change-color");
             EventBus.removeAllListeners("color-choosen");
             EventBus.removeAllListeners("play-single");

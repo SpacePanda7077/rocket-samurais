@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opengame.io/schema/opengame.json",
+  "title": "Rocket Samurai",
+  "tagline": "auto",
+  "description": "Rocket Samurai is a fast 2D platformer arena shooter where you rocket-jump and grind ice rails to outmaneuver a bot. Blast, dodge, grab powerups, and score the most kills before the 2-minute timer runs out.",
+  "genre": "platformer",
+  "kind": "game",
+  "build": {
+    "command": "npm run build-nolog",
+    "output": "dist"
+  },
+  "controls": "auto",
+  "players": {
+    "mode": "single"
+  }
+}

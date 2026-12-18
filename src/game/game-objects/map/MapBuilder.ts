@@ -121,7 +121,7 @@ export class Mapbuilder {
             if (!layer) return;
             // Behind the player in file order, or in front of it.
             layer.setDepth(
-                front.includes(data.name.toLowerCase()) ? 10 : -100 + i,
+                front.includes(data.name.toLowerCase()) ? 10 : -10 + i,
             );
             this.layers.push(layer);
         });
@@ -133,6 +133,24 @@ export class Mapbuilder {
             this.debugGraphics = this.scene.add.graphics().setDepth(20);
         }
         for (const o of objects) this.addCollider(o);
+    }
+
+    /**
+     * The point objects of a Tiled object layer, e.g. "spawn-points" or
+     * "powerups". Duplicates (two points on the same spot) are removed.
+     * Valid after build(); empty if the layer doesn't exist.
+     */
+    points(layerName: string): { name: string; x: number; y: number }[] {
+        const objects = (this.tilemap?.getObjectLayer(layerName)?.objects ??
+            []) as TiledObj[];
+        const out: { name: string; x: number; y: number }[] = [];
+        for (const o of objects) {
+            const x = o.x ?? 0;
+            const y = o.y ?? 0;
+            if (out.some((q) => q.x === x && q.y === y)) continue;
+            out.push({ name: o.name ?? "", x, y });
+        }
+        return out;
     }
 
     private addCollider(o: TiledObj) {
