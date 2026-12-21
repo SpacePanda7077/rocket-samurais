@@ -20,8 +20,7 @@ export interface Segment {
     flips: number; // how many times start/end were swapped (first segment only)
     flipLength: number; // segment length at the moment of the last flip
     startShift: number; // total distance the start has been eaten forward (decay)
-    kind: RoadKind; // normal / boost / fire / shield
-    hp: number; // shield segments break after a few absorbed rockets
+    kind: RoadKind; // normal / boost / fire
 }
 
 /** One glide's worth of road: its own pieces, heading and crumble state. */
@@ -38,8 +37,6 @@ interface Road {
     decayDelay: number;
     kind: RoadKind;
 }
-
-const SHIELD_HP = 3;
 
 /** Shortest signed difference between two angles, in (-PI, PI]. */
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -63,9 +60,8 @@ function distToSegment(px: number, py: number, s: { start: P; end: P }) {
  * Holding the opposite way turns the tip around in an arc.
  *
  * Every glide makes its own road. The back of each road crumbles away all the
- * time. Roads come in kinds: normal, boost (faster grind), fire (burns
- * enemies near it) and shield (absorbs enemy rockets). Blasts can cut roads
- * apart, and a road that loses its tip simply stops growing.
+ * time. Roads come in kinds: normal, boost (faster grind) and fire (burns
+ * enemies near it). Blasts can cut roads apart, and a road that loses its tip simply stops growing.
  *
  * Give every player and bot its OWN builder (a builder has one "current"
  * road), and set `owner` to that character's collider.
@@ -96,7 +92,7 @@ export class GlideRoadBuilder {
     /** Seconds after a glide starts before its back begins to crumble. */
     decayStartDelay = 0.3;
 
-    /** Whose roads these are (fire roads don't burn their owner, shields let their rockets through). */
+    /** Whose roads these are (fire roads don't burn their owner). */
     owner?: Collider;
 
     /** Every builder in the game, so players can grind each other's roads. */
@@ -133,53 +129,6 @@ export class GlideRoadBuilder {
             if (b.owns(seg)) return b.isGrowing(seg);
         }
         return false;
-    }
-
-    /**
-     * First shield road crossed by the path a -> b (not counting roads owned
-     * by `exceptOwner`). `t` is how far along the path, 0..1.
-     */
-    static shieldHit(
-        a: P,
-        b: P,
-        exceptOwner?: Collider,
-    ): { t: number; seg: Segment } | null {
-        const rx = b.x - a.x;
-        const ry = b.y - a.y;
-        let best: { t: number; seg: Segment } | null = null;
-
-        for (const builder of GlideRoadBuilder.instances) {
-            if (exceptOwner && builder.owner === exceptOwner) continue;
-            for (const road of builder.roads) {
-                if (road.kind !== "shield") continue;
-                for (const s of road.segments) {
-                    if (!s.alive) continue;
-                    const sx = s.end.x - s.start.x;
-                    const sy = s.end.y - s.start.y;
-                    const denom = rx * sy - ry * sx;
-                    if (Math.abs(denom) < 1e-6) continue; // parallel
-                    const qx = s.start.x - a.x;
-                    const qy = s.start.y - a.y;
-                    const t = (qx * sy - qy * sx) / denom;
-                    const u = (qx * ry - qy * rx) / denom;
-                    if (t < 0 || t > 1 || u < 0 || u > 1) continue;
-                    if (!best || t < best.t) best = { t, seg: s };
-                }
-            }
-        }
-        return best;
-    }
-
-    /** A shield segment absorbed something: it wears down and finally breaks. */
-    static damageShield(seg: Segment, amount = 1) {
-        seg.hp -= amount;
-        if (seg.hp > 0) return;
-        for (const b of GlideRoadBuilder.instances) {
-            if (b.owns(seg)) {
-                b.removeWhere((s) => s === seg);
-                return;
-            }
-        }
     }
 
     /** Is `p` within `radius` of a fire road that isn't owned by `exceptOwner`? */
@@ -243,7 +192,6 @@ export class GlideRoadBuilder {
             flipLength: 0,
             startShift: 0,
             kind,
-            hp: kind === "shield" ? SHIELD_HP : 1,
         };
     }
 
@@ -280,38 +228,6 @@ export class GlideRoadBuilder {
         };
         this.roads.push(road);
         this.current = road;
-        this.rebuildCollider(seg);
-        this.dirty = true;
-    }
-
-    /**
-     * A free-standing piece of road (used by ice rockets). It lasts `ttl`
-     * seconds, then crumbles. Remember to call updateDecay() on this builder.
-     */
-    spawnRail(
-        x: number,
-        y: number,
-        halfLength: number,
-        angle = 0,
-        kind: RoadKind = "normal",
-        ttl = 5,
-    ) {
-        const dir = { x: Math.cos(angle), y: Math.sin(angle) };
-        const seg = this.makeSegment(
-            { x: x - dir.x * halfLength, y: y - dir.y * halfLength },
-            { x: x + dir.x * halfLength, y: y + dir.y * halfLength },
-            dir,
-            kind,
-        );
-        this.roads.push({
-            segments: [seg],
-            totalLength: halfLength * 2,
-            heading: angle,
-            growing: false,
-            decaying: true,
-            decayDelay: ttl,
-            kind,
-        });
         this.rebuildCollider(seg);
         this.dirty = true;
     }
@@ -602,10 +518,6 @@ export class GlideRoadBuilder {
                     ? { color: this.color, glow: this.glowColor }
                     : ROAD_STYLES[kind];
 
-            // Shield roads get a wide glowing band so you can see what they cover.
-            if (kind === "shield") {
-                this.pass(group, this.thickness * 7, style.glow, 0.13);
-            }
             this.pass(group, this.thickness * 3, style.glow, 0.2); // soft glow
             this.pass(group, this.thickness, style.color, 1); // body
             this.pass(group, this.thickness * 0.35, 0xffffff, 0.9); // highlight

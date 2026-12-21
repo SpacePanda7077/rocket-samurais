@@ -1,0 +1,623 @@
+diff --git a/src/game/game-objects/Powerups.ts b/src/game/game-objects/Powerups.ts
+index 5f3c79a..0758730 100644
+--- a/src/game/game-objects/Powerups.ts
++++ b/src/game/game-objects/Powerups.ts
+@@ -13,7 +13,7 @@ export type RocketKind =
+     | "drill"
+     | "gravity";
+ 
+-export type RoadKind = "normal" | "boost" | "fire" | "shield";
++export type RoadKind = "normal" | "boost" | "fire";
+ 
+ export interface RocketSpec {
+     label: string;
+@@ -31,7 +31,7 @@ export interface RocketSpec {
+     homing?: number; // turn rate in radians per second
+     splitAt?: number; // seconds after launch it splits into minis
+     splitCount?: number;
+-    ice?: boolean; // lays a temporary rail where it lands
++    ice?: boolean; // traps whoever it hits in an ice block
+     drill?: boolean; // flies through platforms (only the ground stops it)
+     selfKnock?: boolean; // does the blast push the shooter? (default true)
+ }
+@@ -163,7 +163,6 @@ export const ROAD_STYLES: Record<
+ > = {
+     boost: { color: 0xd9ff4c, glow: 0x8cff00 },
+     fire: { color: 0xffb347, glow: 0xff4500 },
+-    shield: { color: 0xb3d9ff, glow: 0x3d8bff },
+ };
+ 
+ /** Speed multiplier while grinding on a road type. */
+@@ -171,7 +170,6 @@ export const ROAD_SPEED: Record<RoadKind, number> = {
+     normal: 1,
+     boost: 1.6,
+     fire: 1,
+-    shield: 1,
+ };
+ 
+ export interface PowerupDef {
+@@ -184,6 +182,8 @@ export interface PowerupDef {
+     /** ...or makes your roads this type for `duration` seconds. */
+     road?: RoadKind;
+     duration?: number;
++    /** ...or wraps you in a bubble that soaks this many hits, for `duration` seconds. */
++    shield?: number;
+     /** How often a mystery box gives this one (default 1; lower = rarer). */
+     weight?: number;
+ }
+@@ -237,9 +237,9 @@ export const POWERUPS: PowerupDef[] = [
+     },
+     {
+         id: "shield",
+-        label: "SHIELD ROAD",
++        label: "SHIELD",
+         color: 0x3d8bff,
+-        road: "shield",
++        shield: 3,
+         duration: 15,
+     },
+ ];
+diff --git a/src/game/game-objects/Rockets.ts b/src/game/game-objects/Rockets.ts
+index 7c92ba8..cce2fc0 100644
+--- a/src/game/game-objects/Rockets.ts
++++ b/src/game/game-objects/Rockets.ts
+@@ -42,6 +42,8 @@ export interface RocketInfo {
+ export interface RocketTarget {
+     pos: P;
+     collider: Collider;
++    /** Present while a shield bubble is up: rockets stop at this radius. */
++    shield?: { radius: number; hit: () => void };
+ }
+ 
+ interface Rocket {
+@@ -62,7 +64,7 @@ interface Rocket {
+ 
+ /**
+  * Owns every rocket in the scene: flying, steering, splitting, hitting walls,
+- * being absorbed by shield roads, exploding, and the visual effects. What
++ * being absorbed by shields, exploding, and the visual effects. What
+  * each rocket type does comes from the table in Powerups.ts. Anything that
+  * wants to react to a blast (knockback, damage, breakable blocks...)
+  * subscribes with onExplode().
+@@ -89,7 +91,6 @@ export class RocketManager {
+     private listeners: ((e: Explosion) => void)[] = [];
+     private targets: (() => RocketTarget | null)[] = [];
+     private ignore?: Collider;
+-    private iceBuilder?: GlideRoadBuilder;
+     private readonly notPassable = (c: Collider) =>
+         !glidePassable.has(c.handle);
+     blast:
+@@ -107,11 +108,6 @@ export class RocketManager {
+         this.ignore = collider;
+     }
+ 
+-    /** Ice rockets lay their rails with this builder (call updateDecay on it every frame). */
+-    setIceBuilder(builder: GlideRoadBuilder) {
+-        this.iceBuilder = builder;
+-    }
+-
+     /** Homing rockets chase everything registered here (return null while dead). */
+     registerTarget(locator: () => RocketTarget | null) {
+         this.targets.push(locator);
+@@ -346,14 +342,16 @@ export class RocketManager {
+             ? ((hit as any).timeOfImpact ?? (hit as any).toi ?? 0)
+             : Infinity;
+ 
+-        // 2) shield roads of other players
+-        const shield = GlideRoadBuilder.shieldHit(from, to, r.owner);
+-        const tShield = shield ? shield.t * dist : Infinity;
++        // 2) shield bubbles of other players
++        const shield = this.shieldHit(from, r.dir, dist, r.owner);
+ 
+-        if (shield && tShield < tWorld) {
+-            r.pos.x += r.dir.x * tShield;
+-            r.pos.y += r.dir.y * tShield;
+-            this.absorb(r, shield.seg);
++        if (shield && shield.t < tWorld) {
++            r.pos.x += r.dir.x * shield.t;
++            r.pos.y += r.dir.y * shield.t;
++            // No blast: the bubble just wears down.
++            r.alive = false;
++            shield.hit();
++            this.sparkFx(r.pos.x, r.pos.y, 0x6fb0ff);
+             return;
+         }
+ 
+@@ -369,14 +367,24 @@ export class RocketManager {
+         r.pos.y = to.y;
+     }
+ 
+-    /** A shield road caught the rocket: no blast, the shield just wears down. */
+-    private absorb(
+-        r: Rocket,
+-        seg: Parameters<typeof GlideRoadBuilder.damageShield>[0],
+-    ) {
+-        r.alive = false;
+-        GlideRoadBuilder.damageShield(seg, 1);
+-        this.sparkFx(r.pos.x, r.pos.y, 0x6fb0ff);
++    /** First enemy shield bubble within `dist` along the flight path. */
++    private shieldHit(from: P, dir: P, dist: number, owner?: Collider) {
++        let best: { t: number; hit: () => void } | null = null;
++        for (const locate of this.targets) {
++            const target = locate();
++            if (!target?.shield || target.collider === owner) continue;
++            const { radius, hit } = target.shield;
++            const dx = target.pos.x - from.x;
++            const dy = target.pos.y - from.y;
++            const along = dx * dir.x + dy * dir.y;
++            const off2 = dx * dx + dy * dy - along * along;
++            if (off2 > radius * radius) continue;
++            const half = Math.sqrt(radius * radius - off2);
++            if (along + half < 0) continue; // bubble is behind us
++            const t = Math.max(0, along - half);
++            if (t <= dist && (!best || t < best.t)) best = { t, hit };
++        }
++        return best;
+     }
+ 
+     private place(r: Rocket) {
+@@ -389,7 +397,7 @@ export class RocketManager {
+         this.detonate(r.pos.x, r.pos.y, r.kind, r.owner);
+     }
+ 
+-    /** The actual blast: effects, listeners, cutting roads, ice rails. */
++    /** The actual blast: effects, listeners, cutting roads. */
+     private detonate(x: number, y: number, kind: RocketKind, owner?: Collider) {
+         const spec = ROCKETS[kind];
+ 
+@@ -411,9 +419,6 @@ export class RocketManager {
+         if (spec.cutRadius > 0) {
+             GlideRoadBuilder.cutAll(x, y, spec.cutRadius, owner);
+         }
+-
+-        // Ice: leave a temporary flat rail behind.
+-        if (spec.ice) this.iceBuilder?.spawnRail(x, y - 6, 90, 0, "normal", 5);
+     }
+ 
+     // ------------------------------------------------------------------ fx
+diff --git a/src/game/game-objects/map/GlideRoad.ts b/src/game/game-objects/map/GlideRoad.ts
+index 7d1d1e0..a68a668 100644
+--- a/src/game/game-objects/map/GlideRoad.ts
++++ b/src/game/game-objects/map/GlideRoad.ts
+@@ -20,8 +20,7 @@ export interface Segment {
+     flips: number; // how many times start/end were swapped (first segment only)
+     flipLength: number; // segment length at the moment of the last flip
+     startShift: number; // total distance the start has been eaten forward (decay)
+-    kind: RoadKind; // normal / boost / fire / shield
+-    hp: number; // shield segments break after a few absorbed rockets
++    kind: RoadKind; // normal / boost / fire
+ }
+ 
+ /** One glide's worth of road: its own pieces, heading and crumble state. */
+@@ -39,8 +38,6 @@ interface Road {
+     kind: RoadKind;
+ }
+ 
+-const SHIELD_HP = 3;
+-
+ /** Shortest signed difference between two angles, in (-PI, PI]. */
+ const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+ 
+@@ -63,9 +60,8 @@ function distToSegment(px: number, py: number, s: { start: P; end: P }) {
+  * Holding the opposite way turns the tip around in an arc.
+  *
+  * Every glide makes its own road. The back of each road crumbles away all the
+- * time. Roads come in kinds: normal, boost (faster grind), fire (burns
+- * enemies near it) and shield (absorbs enemy rockets). Blasts can cut roads
+- * apart, and a road that loses its tip simply stops growing.
++ * time. Roads come in kinds: normal, boost (faster grind) and fire (burns
++ * enemies near it). Blasts can cut roads apart, and a road that loses its tip simply stops growing.
+  *
+  * Give every player and bot its OWN builder (a builder has one "current"
+  * road), and set `owner` to that character's collider.
+@@ -96,7 +92,7 @@ export class GlideRoadBuilder {
+     /** Seconds after a glide starts before its back begins to crumble. */
+     decayStartDelay = 0.3;
+ 
+-    /** Whose roads these are (fire roads don't burn their owner, shields let their rockets through). */
++    /** Whose roads these are (fire roads don't burn their owner). */
+     owner?: Collider;
+ 
+     /** Every builder in the game, so players can grind each other's roads. */
+@@ -135,53 +131,6 @@ export class GlideRoadBuilder {
+         return false;
+     }
+ 
+-    /**
+-     * First shield road crossed by the path a -> b (not counting roads owned
+-     * by `exceptOwner`). `t` is how far along the path, 0..1.
+-     */
+-    static shieldHit(
+-        a: P,
+-        b: P,
+-        exceptOwner?: Collider,
+-    ): { t: number; seg: Segment } | null {
+-        const rx = b.x - a.x;
+-        const ry = b.y - a.y;
+-        let best: { t: number; seg: Segment } | null = null;
+-
+-        for (const builder of GlideRoadBuilder.instances) {
+-            if (exceptOwner && builder.owner === exceptOwner) continue;
+-            for (const road of builder.roads) {
+-                if (road.kind !== "shield") continue;
+-                for (const s of road.segments) {
+-                    if (!s.alive) continue;
+-                    const sx = s.end.x - s.start.x;
+-                    const sy = s.end.y - s.start.y;
+-                    const denom = rx * sy - ry * sx;
+-                    if (Math.abs(denom) < 1e-6) continue; // parallel
+-                    const qx = s.start.x - a.x;
+-                    const qy = s.start.y - a.y;
+-                    const t = (qx * sy - qy * sx) / denom;
+-                    const u = (qx * ry - qy * rx) / denom;
+-                    if (t < 0 || t > 1 || u < 0 || u > 1) continue;
+-                    if (!best || t < best.t) best = { t, seg: s };
+-                }
+-            }
+-        }
+-        return best;
+-    }
+-
+-    /** A shield segment absorbed something: it wears down and finally breaks. */
+-    static damageShield(seg: Segment, amount = 1) {
+-        seg.hp -= amount;
+-        if (seg.hp > 0) return;
+-        for (const b of GlideRoadBuilder.instances) {
+-            if (b.owns(seg)) {
+-                b.removeWhere((s) => s === seg);
+-                return;
+-            }
+-        }
+-    }
+-
+     /** Is `p` within `radius` of a fire road that isn't owned by `exceptOwner`? */
+     static burnAt(p: P, radius: number, exceptOwner?: Collider): boolean {
+         for (const builder of GlideRoadBuilder.instances) {
+@@ -243,7 +192,6 @@ export class GlideRoadBuilder {
+             flipLength: 0,
+             startShift: 0,
+             kind,
+-            hp: kind === "shield" ? SHIELD_HP : 1,
+         };
+     }
+ 
+@@ -284,38 +232,6 @@ export class GlideRoadBuilder {
+         this.dirty = true;
+     }
+ 
+-    /**
+-     * A free-standing piece of road (used by ice rockets). It lasts `ttl`
+-     * seconds, then crumbles. Remember to call updateDecay() on this builder.
+-     */
+-    spawnRail(
+-        x: number,
+-        y: number,
+-        halfLength: number,
+-        angle = 0,
+-        kind: RoadKind = "normal",
+-        ttl = 5,
+-    ) {
+-        const dir = { x: Math.cos(angle), y: Math.sin(angle) };
+-        const seg = this.makeSegment(
+-            { x: x - dir.x * halfLength, y: y - dir.y * halfLength },
+-            { x: x + dir.x * halfLength, y: y + dir.y * halfLength },
+-            dir,
+-            kind,
+-        );
+-        this.roads.push({
+-            segments: [seg],
+-            totalLength: halfLength * 2,
+-            heading: angle,
+-            growing: false,
+-            decaying: true,
+-            decayDelay: ttl,
+-            kind,
+-        });
+-        this.rebuildCollider(seg);
+-        this.dirty = true;
+-    }
+-
+     /**
+      * Call every frame while gliding. dtSec = delta / 1000. dir = held
+      * direction (e.g. {x: 1, y: 0} for right). If nothing is held ({x: 0, y: 0}),
+@@ -602,10 +518,6 @@ export class GlideRoadBuilder {
+                     ? { color: this.color, glow: this.glowColor }
+                     : ROAD_STYLES[kind];
+ 
+-            // Shield roads get a wide glowing band so you can see what they cover.
+-            if (kind === "shield") {
+-                this.pass(group, this.thickness * 7, style.glow, 0.13);
+-            }
+             this.pass(group, this.thickness * 3, style.glow, 0.2); // soft glow
+             this.pass(group, this.thickness, style.color, 1); // body
+             this.pass(group, this.thickness * 0.35, 0xffffff, 0.9); // highlight
+diff --git a/src/game/game-objects/player/Physics.ts b/src/game/game-objects/player/Physics.ts
+index 1afe7dc..b769313 100644
+--- a/src/game/game-objects/player/Physics.ts
++++ b/src/game/game-objects/player/Physics.ts
+@@ -269,6 +269,20 @@ export class Physics {
+         this.velocity.y = Math.max(-1500, this.velocity.y + ny * force);
+     }
+ 
++    /**
++     * Stop dead (frozen in ice): drop off any rail, lose all sideways speed
++     * and don't grab a rail for `seconds`. Gravity still applies.
++     */
++    halt(seconds: number) {
++        if (this.grind) this.exitGrind();
++        this.velocity.x = 0;
++        this.velocity.y = Math.max(0, this.velocity.y);
++        this.momentumX = 0;
++        this.airLocked = false;
++        this.lockedVelX = 0;
++        this.grindCooldown = seconds;
++    }
++
+     /** Put the player back at (x, y) with no speed (respawn). */
+     teleport(x: number, y: number) {
+         this.grind = null;
+diff --git a/src/game/game-objects/player/Player.ts b/src/game/game-objects/player/Player.ts
+index 478e0e5..af9283a 100644
+--- a/src/game/game-objects/player/Player.ts
++++ b/src/game/game-objects/player/Player.ts
+@@ -21,6 +21,10 @@ const MUZZLE_DIST = 80; // launcher is 100 wide with origin 0.2 -> 80 px sticks
+  */
+ const STAND_GAP = 27;
+ 
++const FREEZE_TIME = 2.5; // seconds stuck in an ice block
++const FREEZE_IMMUNITY = 1; // seconds after thawing before you can freeze again
++const SHIELD_RADIUS = 48; // bubble that covers the whole character
++
+ /**
+  * Snap an aim vector to one of 8 directions (or {0,0} if barely pushed).
+  * Without this, an analog aim (mouse / stick) changes by a tiny amount every
+@@ -124,6 +128,15 @@ export class Player {
+     items: PowerupDef[] = [];
+     maxItems = 3;
+ 
++    // ---- ice block and shield ----
++    private frozenTimer = 0;
++    private freezeImmunity = 0;
++    private iceBlock: GameObjects.Rectangle;
++    /** Hits the shield can still soak (0 = no shield). */
++    shieldHits = 0;
++    private shieldTimer = 0;
++    private bubble: GameObjects.Arc;
++
+     sprite!: import("../../../export/phaser/skeletor-phaser").Skeleton;
+ 
+     // ---- pose ----
+@@ -174,7 +187,16 @@ export class Player {
+             at: "tip",
+             followRotation: false,
+         });
+-        this.body.add(this.sprite);
++        this.iceBlock = this.scene.add
++            .rectangle(0, -6, 64, 84, 0x9fe8ff, 0.5)
++            .setStrokeStyle(3, 0xffffff, 0.9)
++            .setVisible(false);
++        this.bubble = this.scene.add
++            .circle(0, -4, SHIELD_RADIUS, 0x3d8bff, 0.2)
++            .setStrokeStyle(3, 0xb3d9ff, 0.9)
++            .setVisible(false);
++        // Added after the sprite, so both are drawn over the character.
++        this.body.add([this.sprite, this.iceBlock, this.bubble]);
+         this.physics = new Physics(this.world, x, y);
+         this.bars = this.scene.add.graphics();
+         this.powerText = this.scene.add
+@@ -217,6 +239,13 @@ export class Player {
+                 : {
+                       pos: this.physics.position,
+                       collider: this.physics.collider,
++                      shield:
++                          this.shieldHits > 0
++                              ? {
++                                    radius: SHIELD_RADIUS,
++                                    hit: () => this.hitShield(),
++                                }
++                              : undefined,
+                   },
+         );
+     }
+@@ -262,6 +291,7 @@ export class Player {
+         if (!def) return false;
+         if (def.rocket && this.ammo > 0) return false;
+         if (def.road && this.roadKind !== "normal") return false;
++        if (def.shield && this.shieldHits > 0) return false;
+ 
+         this.items.splice(index, 1);
+         if (def.rocket) {
+@@ -272,6 +302,11 @@ export class Player {
+             this.roadKind = def.road;
+             this.roadTimer = def.duration ?? 15;
+         }
++        if (def.shield) {
++            this.shieldHits = def.shield;
++            this.shieldTimer = def.duration ?? 15;
++            this.bubble.setVisible(true).setAlpha(1);
++        }
+         this.floatText(def.label + "!", def.color);
+         return true;
+     }
+@@ -289,6 +324,64 @@ export class Player {
+         }
+     }
+ 
++    // ------------------------------------------------------- ice and shield
++
++    get isFrozen() {
++        return this.frozenTimer > 0;
++    }
++
++    private freeze() {
++        if (this.isFrozen || this.freezeImmunity > 0) return;
++        this.frozenTimer = FREEZE_TIME;
++        this.physics.halt(FREEZE_TIME);
++        this.sprite.pause();
++        this.iceBlock.setVisible(true);
++    }
++
++    private thaw() {
++        this.frozenTimer = 0;
++        this.sprite.resume();
++        this.iceBlock.setVisible(false);
++    }
++
++    private hitShield() {
++        this.shieldHits--;
++        if (this.shieldHits <= 0) {
++            this.dropShield();
++            return;
++        }
++        // Blink so the hit reads.
++        this.bubble.setAlpha(0.3);
++        this.scene.tweens.add({
++            targets: this.bubble,
++            alpha: 1,
++            duration: 200,
++        });
++    }
++
++    private dropShield() {
++        this.shieldHits = 0;
++        this.shieldTimer = 0;
++        this.bubble.setVisible(false);
++    }
++
++    private updateStatus(dt: number) {
++        if (this.isFrozen) {
++            this.frozenTimer -= dt;
++            if (this.frozenTimer <= 0) {
++                this.thaw();
++                this.freezeImmunity = FREEZE_IMMUNITY;
++            }
++        } else {
++            this.freezeImmunity -= dt;
++        }
++
++        if (this.shieldHits > 0) {
++            this.shieldTimer -= dt;
++            if (this.shieldTimer <= 0) this.dropShield();
++        }
++    }
++
+     // --------------------------------------------------------------- health
+ 
+     /** A blast went off: knock us around and hurt us (unless it was our own rocket). */
+@@ -296,14 +389,25 @@ export class Player {
+         if (this.dead) return;
+ 
+         const own = e.owner === this.physics.collider;
+-        if (!own || e.selfKnock) {
++        const p = this.physics.position;
++        const dist = Math.hypot(p.x - e.x, p.y - e.y);
++        const inBlast = dist < e.radius;
++
++        // The shield covers us from enemy splash damage too.
++        if (!own && inBlast && this.shieldHits > 0) {
++            this.hitShield();
++            return;
++        }
++
++        if (!own && inBlast && ROCKETS[e.kind].ice) this.freeze();
++
++        // Stuck in ice: blasts can still hurt, but can't move us.
++        if (!this.isFrozen && (!own || e.selfKnock)) {
+             this.physics.applyExplosion(e.x, e.y, e.radius, e.power);
+         }
+         if (own) return; // rocket jumping is free
+ 
+-        const p = this.physics.position;
+-        const dist = Math.hypot(p.x - e.x, p.y - e.y);
+-        if (dist < e.radius) this.takeDamage(e.damage * (1 - dist / e.radius));
++        if (inBlast) this.takeDamage(e.damage * (1 - dist / e.radius));
+     }
+ 
+     takeDamage(amount: number, showNumber = true) {
+@@ -342,6 +446,9 @@ export class Player {
+         this.ammo = 0;
+         this.roadKind = "normal";
+         this.roadTimer = 0;
++        this.thaw();
++        this.freezeImmunity = 0;
++        this.dropShield();
+ 
+         // Let go of the road (it keeps crumbling by itself).
+         if (this.roadStarted) {
+@@ -413,6 +520,9 @@ export class Player {
+                 `${this.roadKind.toUpperCase()} ROAD ${Math.ceil(this.roadTimer)}s`,
+             );
+         }
++        if (this.shieldHits > 0) {
++            active.push(`SHIELD x${this.shieldHits}`);
++        }
+         if (active.length) lines.push(active.join("  "));
+ 
+         if (this.items.length) {
+@@ -579,7 +689,18 @@ export class Player {
+     // --------------------------------------------------------------- update
+ 
+     update(dt: number, move_input: FullInput) {
+-        this.updateAnimation(move_input);
++        // Frozen solid: every control is ignored until the ice breaks.
++        if (this.isFrozen) {
++            move_input = {
++                ...move_input,
++                horizontal: 0,
++                jump: false,
++                isGliding: false,
++                isShooting: false,
++            };
++        } else {
++            this.updateAnimation(move_input);
++        }
+         if (this.dead) {
+             this.respawnTimer -= dt;
+             this.glideRoadBuilder.updateDecay(dt);
+@@ -600,6 +721,8 @@ export class Player {
+             if (this.roadTimer <= 0) this.roadKind = "normal";
+         }
+ 
++        this.updateStatus(dt);
++
+         const gliding = this.updateEnergy(dt, move_input.isGliding);
+ 
+         // Held power-ups switch themselves on.
+@@ -671,6 +794,7 @@ export class Player {
+ 
+         // Standing in an enemy's fire road burns.
+         if (
++            this.shieldHits === 0 &&
+             GlideRoadBuilder.burnAt(
+                 this.physics.position,
+                 42,
+diff --git a/src/game/scenes/Game.ts b/src/game/scenes/Game.ts
+index 20c83ad..e109975 100644
+--- a/src/game/scenes/Game.ts
++++ b/src/game/scenes/Game.ts
+@@ -25,7 +25,6 @@ export class Game extends Scene {
+     gameCamera: GameCamera;
+     hud: MatchHud;
+     pickups: PickupManager;
+-    iceRails: GlideRoadBuilder;
+     input_ctrl: { read(): FullInput };
+     sky: Phaser.GameObjects.Sky;
+     crosshair: Phaser.GameObjects.Image;
+@@ -80,9 +79,6 @@ export class Game extends Scene {
+         map.build("fez");
+ 
+         this.rockets = new RocketManager(this, this.world);
+-        // Ice rockets lay their rails with this builder (it is updated in update()).
+-        this.iceRails = new GlideRoadBuilder(this, this.world);
+-        this.rockets.setIceBuilder(this.iceRails);
+ 
+         this.debugger = new RapierDebugDrawer(this, this.world);
+         this.debugger.setDepth(1000);
+@@ -183,7 +179,6 @@ export class Game extends Scene {
+         this.player.update(dt, input);
+         this.bot.update(dt, this.player);
+         this.rockets.update(dt);
+-        this.iceRails.updateDecay(dt);
+         this.pickups.update(dt, [this.player, this.bot.player]);
+         this.world.step();
+         this.player.sync();

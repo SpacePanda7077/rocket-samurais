@@ -10,10 +10,11 @@ export type RocketKind =
     | "mini" // the little ones a cluster rocket splits into
     | "homing"
     | "ice"
+    | "electric"
     | "drill"
     | "gravity";
 
-export type RoadKind = "normal" | "boost" | "fire" | "shield";
+export type RoadKind = "normal" | "boost" | "fire";
 
 export interface RocketSpec {
     label: string;
@@ -31,7 +32,9 @@ export interface RocketSpec {
     homing?: number; // turn rate in radians per second
     splitAt?: number; // seconds after launch it splits into minis
     splitCount?: number;
-    ice?: boolean; // lays a temporary rail where it lands
+    ice?: boolean; // traps whoever it hits in an ice block
+    /** Drains energy from enemies near the rocket, plus `burst` if they're in the blast. */
+    zap?: { radius: number; drainPerSec: number; burst: number };
     drill?: boolean; // flies through platforms (only the ground stops it)
     selfKnock?: boolean; // does the blast push the shooter? (default true)
 }
@@ -125,6 +128,21 @@ export const ROCKETS: Record<RocketKind, RocketSpec> = {
         cooldown: 0.8,
         ice: true,
     },
+    electric: {
+        label: "ELECTRIC",
+        color: 0xfff36b,
+        size: [22, 8],
+        speedStart: 350, // slowish, so it stays near its target longer
+        speedMax: 600,
+        accel: 800,
+        life: 3,
+        radius: 130,
+        power: 300,
+        damage: 15,
+        cutRadius: 0,
+        cooldown: 0.9,
+        zap: { radius: 160, drainPerSec: 150, burst: 60 },
+    },
     drill: {
         label: "DRILL",
         color: 0xb066ff,
@@ -163,7 +181,6 @@ export const ROAD_STYLES: Record<
 > = {
     boost: { color: 0xd9ff4c, glow: 0x8cff00 },
     fire: { color: 0xffb347, glow: 0xff4500 },
-    shield: { color: 0xb3d9ff, glow: 0x3d8bff },
 };
 
 /** Speed multiplier while grinding on a road type. */
@@ -171,7 +188,6 @@ export const ROAD_SPEED: Record<RoadKind, number> = {
     normal: 1,
     boost: 1.6,
     fire: 1,
-    shield: 1,
 };
 
 export interface PowerupDef {
@@ -184,6 +200,8 @@ export interface PowerupDef {
     /** ...or makes your roads this type for `duration` seconds. */
     road?: RoadKind;
     duration?: number;
+    /** ...or wraps you in a bubble with this much strength (rocket damage wears it down), for `duration` seconds. */
+    shield?: number;
     /** How often a mystery box gives this one (default 1; lower = rarer). */
     weight?: number;
 }
@@ -212,6 +230,13 @@ export const POWERUPS: PowerupDef[] = [
         ammo: 3,
     },
     { id: "ice", label: "ICE", color: 0x9fe8ff, rocket: "ice", ammo: 4 },
+    {
+        id: "electric",
+        label: "ELECTRIC",
+        color: 0xfff36b,
+        rocket: "electric",
+        ammo: 3,
+    },
     { id: "drill", label: "DRILL", color: 0xb066ff, rocket: "drill", ammo: 3 },
     {
         id: "gravity",
@@ -237,9 +262,9 @@ export const POWERUPS: PowerupDef[] = [
     },
     {
         id: "shield",
-        label: "SHIELD ROAD",
+        label: "SHIELD",
         color: 0x3d8bff,
-        road: "shield",
+        shield: 150,
         duration: 15,
     },
 ];

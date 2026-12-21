@@ -21,6 +21,10 @@ const MUZZLE_DIST = 80; // launcher is 100 wide with origin 0.2 -> 80 px sticks 
  */
 const STAND_GAP = 27;
 
+const FREEZE_TIME = 2.5; // seconds stuck in an ice block
+const FREEZE_IMMUNITY = 1; // seconds after thawing before you can freeze again
+const SHIELD_RADIUS = 48; // bubble that covers the whole character
+
 /**
  * Snap an aim vector to one of 8 directions (or {0,0} if barely pushed).
  * Without this, an analog aim (mouse / stick) changes by a tiny amount every
@@ -124,6 +128,16 @@ export class Player {
     items: PowerupDef[] = [];
     maxItems = 3;
 
+    // ---- ice block and shield ----
+    private frozenTimer = 0;
+    private freezeImmunity = 0;
+    private iceBlock: GameObjects.Rectangle;
+    /** Strength left in the shield (0 = no shield). */
+    shieldHp = 0;
+    private shieldMax = 1;
+    private shieldTimer = 0;
+    private bubble: GameObjects.Arc;
+
     sprite!: import("../../../export/phaser/skeletor-phaser").Skeleton;
 
     // ---- pose ----
@@ -174,7 +188,16 @@ export class Player {
             at: "tip",
             followRotation: false,
         });
-        this.body.add(this.sprite);
+        this.iceBlock = this.scene.add
+            .rectangle(0, -6, 64, 84, 0x9fe8ff, 0.5)
+            .setStrokeStyle(3, 0xffffff, 0.9)
+            .setVisible(false);
+        this.bubble = this.scene.add
+            .circle(0, -4, SHIELD_RADIUS, 0x3d8bff, 0.2)
+            .setStrokeStyle(3, 0xb3d9ff, 0.9)
+            .setVisible(false);
+        // Added after the sprite, so both are drawn over the character.
+        this.body.add([this.sprite, this.iceBlock, this.bubble]);
         this.physics = new Physics(this.world, x, y);
         this.bars = this.scene.add.graphics();
         this.powerText = this.scene.add
@@ -217,6 +240,14 @@ export class Player {
                 : {
                       pos: this.physics.position,
                       collider: this.physics.collider,
+                      shield:
+                          this.shieldHp > 0
+                              ? {
+                                    radius: SHIELD_RADIUS,
+                                    hit: (damage) => this.hitShield(damage),
+                                }
+                              : undefined,
+                      drain: (amount) => this.drainEnergy(amount),
                   },
         );
     }
@@ -262,6 +293,7 @@ export class Player {
         if (!def) return false;
         if (def.rocket && this.ammo > 0) return false;
         if (def.road && this.roadKind !== "normal") return false;
+        if (def.shield && this.shieldHp > 0) return false;
 
         this.items.splice(index, 1);
         if (def.rocket) {
@@ -271,6 +303,11 @@ export class Player {
         if (def.road) {
             this.roadKind = def.road;
             this.roadTimer = def.duration ?? 15;
+        }
+        if (def.shield) {
+            this.shieldHp = this.shieldMax = def.shield;
+            this.shieldTimer = def.duration ?? 15;
+            this.bubble.setVisible(true).setAlpha(1).setScale(1);
         }
         this.floatText(def.label + "!", def.color);
         return true;
@@ -289,6 +326,75 @@ export class Player {
         }
     }
 
+    // ------------------------------------------------------- ice and shield
+
+    get isFrozen() {
+        return this.frozenTimer > 0;
+    }
+
+    private freeze() {
+        if (this.isFrozen || this.freezeImmunity > 0) return;
+        this.frozenTimer = FREEZE_TIME;
+        this.physics.halt(FREEZE_TIME);
+        this.sprite.pause();
+        this.iceBlock.setVisible(true);
+    }
+
+    private thaw() {
+        this.frozenTimer = 0;
+        this.sprite.resume();
+        this.iceBlock.setVisible(false);
+    }
+
+    /** Every hit wears the bubble down: it gets fainter and tighter. */
+    private hitShield(damage: number) {
+        this.shieldHp -= damage;
+        if (this.shieldHp <= 0) {
+            this.dropShield();
+            return;
+        }
+        const left = this.shieldHp / this.shieldMax;
+        this.bubble.setScale(0.8 + 0.2 * left);
+        // Blink, then settle at the weaker look.
+        this.scene.tweens.killTweensOf(this.bubble);
+        this.bubble.setAlpha(0.1);
+        this.scene.tweens.add({
+            targets: this.bubble,
+            alpha: 0.35 + 0.65 * left,
+            duration: 200,
+        });
+    }
+
+    drainEnergy(amount: number) {
+        if (this.dead || this.shieldHp > 0) return;
+        this.energy = Math.max(0, this.energy - amount);
+        this.regenTimer = this.regenDelay;
+        if (this.energy === 0) this.exhausted = true;
+    }
+
+    private dropShield() {
+        this.shieldHp = 0;
+        this.shieldTimer = 0;
+        this.bubble.setVisible(false);
+    }
+
+    private updateStatus(dt: number) {
+        if (this.isFrozen) {
+            this.frozenTimer -= dt;
+            if (this.frozenTimer <= 0) {
+                this.thaw();
+                this.freezeImmunity = FREEZE_IMMUNITY;
+            }
+        } else {
+            this.freezeImmunity -= dt;
+        }
+
+        if (this.shieldHp > 0) {
+            this.shieldTimer -= dt;
+            if (this.shieldTimer <= 0) this.dropShield();
+        }
+    }
+
     // --------------------------------------------------------------- health
 
     /** A blast went off: knock us around and hurt us (unless it was our own rocket). */
@@ -296,14 +402,29 @@ export class Player {
         if (this.dead) return;
 
         const own = e.owner === this.physics.collider;
-        if (!own || e.selfKnock) {
+        const p = this.physics.position;
+        const dist = Math.hypot(p.x - e.x, p.y - e.y);
+        const inBlast = dist < e.radius;
+
+        // The shield covers us from enemy splash damage too.
+        if (!own && inBlast && this.shieldHp > 0) {
+            this.hitShield(e.damage * (1 - dist / e.radius));
+            return;
+        }
+
+        if (!own && inBlast) {
+            const { ice, zap } = ROCKETS[e.kind];
+            if (ice) this.freeze();
+            if (zap) this.drainEnergy(zap.burst);
+        }
+
+        // Stuck in ice: blasts can still hurt, but can't move us.
+        if (!this.isFrozen && (!own || e.selfKnock)) {
             this.physics.applyExplosion(e.x, e.y, e.radius, e.power);
         }
         if (own) return; // rocket jumping is free
 
-        const p = this.physics.position;
-        const dist = Math.hypot(p.x - e.x, p.y - e.y);
-        if (dist < e.radius) this.takeDamage(e.damage * (1 - dist / e.radius));
+        if (inBlast) this.takeDamage(e.damage * (1 - dist / e.radius));
     }
 
     takeDamage(amount: number, showNumber = true) {
@@ -342,6 +463,9 @@ export class Player {
         this.ammo = 0;
         this.roadKind = "normal";
         this.roadTimer = 0;
+        this.thaw();
+        this.freezeImmunity = 0;
+        this.dropShield();
 
         // Let go of the road (it keeps crumbling by itself).
         if (this.roadStarted) {
@@ -411,6 +535,11 @@ export class Player {
         if (this.roadKind !== "normal") {
             active.push(
                 `${this.roadKind.toUpperCase()} ROAD ${Math.ceil(this.roadTimer)}s`,
+            );
+        }
+        if (this.shieldHp > 0) {
+            active.push(
+                `SHIELD ${Math.ceil((this.shieldHp / this.shieldMax) * 100)}%`,
             );
         }
         if (active.length) lines.push(active.join("  "));
@@ -579,7 +708,18 @@ export class Player {
     // --------------------------------------------------------------- update
 
     update(dt: number, move_input: FullInput) {
-        this.updateAnimation(move_input);
+        // Frozen solid: every control is ignored until the ice breaks.
+        if (this.isFrozen) {
+            move_input = {
+                ...move_input,
+                horizontal: 0,
+                jump: false,
+                isGliding: false,
+                isShooting: false,
+            };
+        } else {
+            this.updateAnimation(move_input);
+        }
         if (this.dead) {
             this.respawnTimer -= dt;
             this.glideRoadBuilder.updateDecay(dt);
@@ -599,6 +739,8 @@ export class Player {
             this.roadTimer -= dt;
             if (this.roadTimer <= 0) this.roadKind = "normal";
         }
+
+        this.updateStatus(dt);
 
         const gliding = this.updateEnergy(dt, move_input.isGliding);
 
@@ -671,6 +813,7 @@ export class Player {
 
         // Standing in an enemy's fire road burns.
         if (
+            this.shieldHp === 0 &&
             GlideRoadBuilder.burnAt(
                 this.physics.position,
                 42,

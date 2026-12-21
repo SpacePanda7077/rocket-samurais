@@ -25,7 +25,6 @@ export class Game extends Scene {
     gameCamera: GameCamera;
     hud: MatchHud;
     pickups: PickupManager;
-    iceRails: GlideRoadBuilder;
     input_ctrl: { read(): FullInput };
     sky: Phaser.GameObjects.Sky;
     crosshair: Phaser.GameObjects.Image;
@@ -80,9 +79,6 @@ export class Game extends Scene {
         map.build("fez");
 
         this.rockets = new RocketManager(this, this.world);
-        // Ice rockets lay their rails with this builder (it is updated in update()).
-        this.iceRails = new GlideRoadBuilder(this, this.world);
-        this.rockets.setIceBuilder(this.iceRails);
 
         this.debugger = new RapierDebugDrawer(this, this.world);
         this.debugger.setDepth(1000);
@@ -183,7 +179,6 @@ export class Game extends Scene {
         this.player.update(dt, input);
         this.bot.update(dt, this.player);
         this.rockets.update(dt);
-        this.iceRails.updateDecay(dt);
         this.pickups.update(dt, [this.player, this.bot.player]);
         this.world.step();
         this.player.sync();

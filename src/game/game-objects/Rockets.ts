@@ -42,6 +42,10 @@ export interface RocketInfo {
 export interface RocketTarget {
     pos: P;
     collider: Collider;
+    /** Present while a shield bubble is up: rockets stop at this radius. */
+    shield?: { radius: number; hit: (damage: number) => void };
+    /** Take energy away (electric rockets). */
+    drain?: (amount: number) => void;
 }
 
 interface Rocket {
@@ -62,7 +66,7 @@ interface Rocket {
 
 /**
  * Owns every rocket in the scene: flying, steering, splitting, hitting walls,
- * being absorbed by shield roads, exploding, and the visual effects. What
+ * being absorbed by shields, exploding, and the visual effects. What
  * each rocket type does comes from the table in Powerups.ts. Anything that
  * wants to react to a blast (knockback, damage, breakable blocks...)
  * subscribes with onExplode().
@@ -89,7 +93,6 @@ export class RocketManager {
     private listeners: ((e: Explosion) => void)[] = [];
     private targets: (() => RocketTarget | null)[] = [];
     private ignore?: Collider;
-    private iceBuilder?: GlideRoadBuilder;
     private readonly notPassable = (c: Collider) =>
         !glidePassable.has(c.handle);
     blast:
@@ -105,11 +108,6 @@ export class RocketManager {
     /** Rockets pass through this collider (the shooter's own body). */
     setIgnoreCollider(collider: Collider) {
         this.ignore = collider;
-    }
-
-    /** Ice rockets lay their rails with this builder (call updateDecay on it every frame). */
-    setIceBuilder(builder: GlideRoadBuilder) {
-        this.iceBuilder = builder;
     }
 
     /** Homing rockets chase everything registered here (return null while dead). */
@@ -197,6 +195,7 @@ export class RocketManager {
 
             this.place(r);
             r.trailTimer -= dtSec;
+            if (spec.zap) this.zap(r, spec.zap, dtSec, r.trailTimer <= 0);
             if (r.trailTimer <= 0) {
                 r.trailTimer = 0.02;
                 this.puff(r);
@@ -346,14 +345,16 @@ export class RocketManager {
             ? ((hit as any).timeOfImpact ?? (hit as any).toi ?? 0)
             : Infinity;
 
-        // 2) shield roads of other players
-        const shield = GlideRoadBuilder.shieldHit(from, to, r.owner);
-        const tShield = shield ? shield.t * dist : Infinity;
+        // 2) shield bubbles of other players
+        const shield = this.shieldHit(from, r.dir, dist, r.owner);
 
-        if (shield && tShield < tWorld) {
-            r.pos.x += r.dir.x * tShield;
-            r.pos.y += r.dir.y * tShield;
-            this.absorb(r, shield.seg);
+        if (shield && shield.t < tWorld) {
+            r.pos.x += r.dir.x * shield.t;
+            r.pos.y += r.dir.y * shield.t;
+            // No blast: the bubble just wears down.
+            r.alive = false;
+            shield.hit(r.spec.damage);
+            this.sparkFx(r.pos.x, r.pos.y, 0x6fb0ff);
             return;
         }
 
@@ -369,14 +370,54 @@ export class RocketManager {
         r.pos.y = to.y;
     }
 
-    /** A shield road caught the rocket: no blast, the shield just wears down. */
-    private absorb(
+    /** Drain every enemy near an electric rocket, with an arc to show it. */
+    private zap(
         r: Rocket,
-        seg: Parameters<typeof GlideRoadBuilder.damageShield>[0],
+        { radius, drainPerSec }: NonNullable<RocketSpec["zap"]>,
+        dtSec: number,
+        drawArc: boolean,
     ) {
-        r.alive = false;
-        GlideRoadBuilder.damageShield(seg, 1);
-        this.sparkFx(r.pos.x, r.pos.y, 0x6fb0ff);
+        for (const locate of this.targets) {
+            const t = locate();
+            if (!t?.drain || t.shield || t.collider === r.owner) continue;
+            const dx = t.pos.x - r.pos.x;
+            const dy = t.pos.y - r.pos.y;
+            if (Math.hypot(dx, dy) > radius) continue;
+            t.drain(drainPerSec * dtSec);
+            if (!drawArc) continue;
+
+            const arc = this.scene.add.graphics().setDepth(101);
+            arc.lineStyle(2, r.spec.color, 1).beginPath();
+            arc.moveTo(r.pos.x, r.pos.y);
+            for (let i = 1; i < 5; i++) {
+                arc.lineTo(
+                    r.pos.x + (dx * i) / 5 + PMath.FloatBetween(-10, 10),
+                    r.pos.y + (dy * i) / 5 + PMath.FloatBetween(-10, 10),
+                );
+            }
+            arc.lineTo(t.pos.x, t.pos.y).strokePath();
+            this.scene.time.delayedCall(40, () => arc.destroy());
+        }
+    }
+
+    /** First enemy shield bubble within `dist` along the flight path. */
+    private shieldHit(from: P, dir: P, dist: number, owner?: Collider) {
+        let best: { t: number; hit: (damage: number) => void } | null = null;
+        for (const locate of this.targets) {
+            const target = locate();
+            if (!target?.shield || target.collider === owner) continue;
+            const { radius, hit } = target.shield;
+            const dx = target.pos.x - from.x;
+            const dy = target.pos.y - from.y;
+            const along = dx * dir.x + dy * dir.y;
+            const off2 = dx * dx + dy * dy - along * along;
+            if (off2 > radius * radius) continue;
+            const half = Math.sqrt(radius * radius - off2);
+            if (along + half < 0) continue; // bubble is behind us
+            const t = Math.max(0, along - half);
+            if (t <= dist && (!best || t < best.t)) best = { t, hit };
+        }
+        return best;
     }
 
     private place(r: Rocket) {
@@ -389,7 +430,7 @@ export class RocketManager {
         this.detonate(r.pos.x, r.pos.y, r.kind, r.owner);
     }
 
-    /** The actual blast: effects, listeners, cutting roads, ice rails. */
+    /** The actual blast: effects, listeners, cutting roads. */
     private detonate(x: number, y: number, kind: RocketKind, owner?: Collider) {
         const spec = ROCKETS[kind];
 
@@ -411,9 +452,6 @@ export class RocketManager {
         if (spec.cutRadius > 0) {
             GlideRoadBuilder.cutAll(x, y, spec.cutRadius, owner);
         }
-
-        // Ice: leave a temporary flat rail behind.
-        if (spec.ice) this.iceBuilder?.spawnRail(x, y - 6, 90, 0, "normal", 5);
     }
 
     // ------------------------------------------------------------------ fx

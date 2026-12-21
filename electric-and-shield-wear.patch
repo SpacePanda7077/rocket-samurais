@@ -1,0 +1,294 @@
+diff --git a/src/game/game-objects/Powerups.ts b/src/game/game-objects/Powerups.ts
+index 0758730..06d6d39 100644
+--- a/src/game/game-objects/Powerups.ts
++++ b/src/game/game-objects/Powerups.ts
+@@ -10,6 +10,7 @@ export type RocketKind =
+     | "mini" // the little ones a cluster rocket splits into
+     | "homing"
+     | "ice"
++    | "electric"
+     | "drill"
+     | "gravity";
+ 
+@@ -32,6 +33,8 @@ export interface RocketSpec {
+     splitAt?: number; // seconds after launch it splits into minis
+     splitCount?: number;
+     ice?: boolean; // traps whoever it hits in an ice block
++    /** Drains energy from enemies near the rocket, plus `burst` if they're in the blast. */
++    zap?: { radius: number; drainPerSec: number; burst: number };
+     drill?: boolean; // flies through platforms (only the ground stops it)
+     selfKnock?: boolean; // does the blast push the shooter? (default true)
+ }
+@@ -125,6 +128,21 @@ export const ROCKETS: Record<RocketKind, RocketSpec> = {
+         cooldown: 0.8,
+         ice: true,
+     },
++    electric: {
++        label: "ELECTRIC",
++        color: 0xfff36b,
++        size: [22, 8],
++        speedStart: 350, // slowish, so it stays near its target longer
++        speedMax: 600,
++        accel: 800,
++        life: 3,
++        radius: 130,
++        power: 300,
++        damage: 15,
++        cutRadius: 0,
++        cooldown: 0.9,
++        zap: { radius: 160, drainPerSec: 150, burst: 60 },
++    },
+     drill: {
+         label: "DRILL",
+         color: 0xb066ff,
+@@ -182,7 +200,7 @@ export interface PowerupDef {
+     /** ...or makes your roads this type for `duration` seconds. */
+     road?: RoadKind;
+     duration?: number;
+-    /** ...or wraps you in a bubble that soaks this many hits, for `duration` seconds. */
++    /** ...or wraps you in a bubble with this much strength (rocket damage wears it down), for `duration` seconds. */
+     shield?: number;
+     /** How often a mystery box gives this one (default 1; lower = rarer). */
+     weight?: number;
+@@ -212,6 +230,13 @@ export const POWERUPS: PowerupDef[] = [
+         ammo: 3,
+     },
+     { id: "ice", label: "ICE", color: 0x9fe8ff, rocket: "ice", ammo: 4 },
++    {
++        id: "electric",
++        label: "ELECTRIC",
++        color: 0xfff36b,
++        rocket: "electric",
++        ammo: 3,
++    },
+     { id: "drill", label: "DRILL", color: 0xb066ff, rocket: "drill", ammo: 3 },
+     {
+         id: "gravity",
+@@ -239,7 +264,7 @@ export const POWERUPS: PowerupDef[] = [
+         id: "shield",
+         label: "SHIELD",
+         color: 0x3d8bff,
+-        shield: 3,
++        shield: 150,
+         duration: 15,
+     },
+ ];
+diff --git a/src/game/game-objects/Rockets.ts b/src/game/game-objects/Rockets.ts
+index cce2fc0..04f9d0b 100644
+--- a/src/game/game-objects/Rockets.ts
++++ b/src/game/game-objects/Rockets.ts
+@@ -43,7 +43,9 @@ export interface RocketTarget {
+     pos: P;
+     collider: Collider;
+     /** Present while a shield bubble is up: rockets stop at this radius. */
+-    shield?: { radius: number; hit: () => void };
++    shield?: { radius: number; hit: (damage: number) => void };
++    /** Take energy away (electric rockets). */
++    drain?: (amount: number) => void;
+ }
+ 
+ interface Rocket {
+@@ -193,6 +195,7 @@ export class RocketManager {
+ 
+             this.place(r);
+             r.trailTimer -= dtSec;
++            if (spec.zap) this.zap(r, spec.zap, dtSec, r.trailTimer <= 0);
+             if (r.trailTimer <= 0) {
+                 r.trailTimer = 0.02;
+                 this.puff(r);
+@@ -350,7 +353,7 @@ export class RocketManager {
+             r.pos.y += r.dir.y * shield.t;
+             // No blast: the bubble just wears down.
+             r.alive = false;
+-            shield.hit();
++            shield.hit(r.spec.damage);
+             this.sparkFx(r.pos.x, r.pos.y, 0x6fb0ff);
+             return;
+         }
+@@ -367,9 +370,39 @@ export class RocketManager {
+         r.pos.y = to.y;
+     }
+ 
++    /** Drain every enemy near an electric rocket, with an arc to show it. */
++    private zap(
++        r: Rocket,
++        { radius, drainPerSec }: NonNullable<RocketSpec["zap"]>,
++        dtSec: number,
++        drawArc: boolean,
++    ) {
++        for (const locate of this.targets) {
++            const t = locate();
++            if (!t?.drain || t.shield || t.collider === r.owner) continue;
++            const dx = t.pos.x - r.pos.x;
++            const dy = t.pos.y - r.pos.y;
++            if (Math.hypot(dx, dy) > radius) continue;
++            t.drain(drainPerSec * dtSec);
++            if (!drawArc) continue;
++
++            const arc = this.scene.add.graphics().setDepth(101);
++            arc.lineStyle(2, r.spec.color, 1).beginPath();
++            arc.moveTo(r.pos.x, r.pos.y);
++            for (let i = 1; i < 5; i++) {
++                arc.lineTo(
++                    r.pos.x + (dx * i) / 5 + PMath.FloatBetween(-10, 10),
++                    r.pos.y + (dy * i) / 5 + PMath.FloatBetween(-10, 10),
++                );
++            }
++            arc.lineTo(t.pos.x, t.pos.y).strokePath();
++            this.scene.time.delayedCall(40, () => arc.destroy());
++        }
++    }
++
+     /** First enemy shield bubble within `dist` along the flight path. */
+     private shieldHit(from: P, dir: P, dist: number, owner?: Collider) {
+-        let best: { t: number; hit: () => void } | null = null;
++        let best: { t: number; hit: (damage: number) => void } | null = null;
+         for (const locate of this.targets) {
+             const target = locate();
+             if (!target?.shield || target.collider === owner) continue;
+diff --git a/src/game/game-objects/player/Player.ts b/src/game/game-objects/player/Player.ts
+index af9283a..cdd0dda 100644
+--- a/src/game/game-objects/player/Player.ts
++++ b/src/game/game-objects/player/Player.ts
+@@ -132,8 +132,9 @@ export class Player {
+     private frozenTimer = 0;
+     private freezeImmunity = 0;
+     private iceBlock: GameObjects.Rectangle;
+-    /** Hits the shield can still soak (0 = no shield). */
+-    shieldHits = 0;
++    /** Strength left in the shield (0 = no shield). */
++    shieldHp = 0;
++    private shieldMax = 1;
+     private shieldTimer = 0;
+     private bubble: GameObjects.Arc;
+ 
+@@ -240,12 +241,13 @@ export class Player {
+                       pos: this.physics.position,
+                       collider: this.physics.collider,
+                       shield:
+-                          this.shieldHits > 0
++                          this.shieldHp > 0
+                               ? {
+                                     radius: SHIELD_RADIUS,
+-                                    hit: () => this.hitShield(),
++                                    hit: (damage) => this.hitShield(damage),
+                                 }
+                               : undefined,
++                      drain: (amount) => this.drainEnergy(amount),
+                   },
+         );
+     }
+@@ -291,7 +293,7 @@ export class Player {
+         if (!def) return false;
+         if (def.rocket && this.ammo > 0) return false;
+         if (def.road && this.roadKind !== "normal") return false;
+-        if (def.shield && this.shieldHits > 0) return false;
++        if (def.shield && this.shieldHp > 0) return false;
+ 
+         this.items.splice(index, 1);
+         if (def.rocket) {
+@@ -303,9 +305,9 @@ export class Player {
+             this.roadTimer = def.duration ?? 15;
+         }
+         if (def.shield) {
+-            this.shieldHits = def.shield;
++            this.shieldHp = this.shieldMax = def.shield;
+             this.shieldTimer = def.duration ?? 15;
+-            this.bubble.setVisible(true).setAlpha(1);
++            this.bubble.setVisible(true).setAlpha(1).setScale(1);
+         }
+         this.floatText(def.label + "!", def.color);
+         return true;
+@@ -344,23 +346,34 @@ export class Player {
+         this.iceBlock.setVisible(false);
+     }
+ 
+-    private hitShield() {
+-        this.shieldHits--;
+-        if (this.shieldHits <= 0) {
++    /** Every hit wears the bubble down: it gets fainter and tighter. */
++    private hitShield(damage: number) {
++        this.shieldHp -= damage;
++        if (this.shieldHp <= 0) {
+             this.dropShield();
+             return;
+         }
+-        // Blink so the hit reads.
+-        this.bubble.setAlpha(0.3);
++        const left = this.shieldHp / this.shieldMax;
++        this.bubble.setScale(0.8 + 0.2 * left);
++        // Blink, then settle at the weaker look.
++        this.scene.tweens.killTweensOf(this.bubble);
++        this.bubble.setAlpha(0.1);
+         this.scene.tweens.add({
+             targets: this.bubble,
+-            alpha: 1,
++            alpha: 0.35 + 0.65 * left,
+             duration: 200,
+         });
+     }
+ 
++    drainEnergy(amount: number) {
++        if (this.dead || this.shieldHp > 0) return;
++        this.energy = Math.max(0, this.energy - amount);
++        this.regenTimer = this.regenDelay;
++        if (this.energy === 0) this.exhausted = true;
++    }
++
+     private dropShield() {
+-        this.shieldHits = 0;
++        this.shieldHp = 0;
+         this.shieldTimer = 0;
+         this.bubble.setVisible(false);
+     }
+@@ -376,7 +389,7 @@ export class Player {
+             this.freezeImmunity -= dt;
+         }
+ 
+-        if (this.shieldHits > 0) {
++        if (this.shieldHp > 0) {
+             this.shieldTimer -= dt;
+             if (this.shieldTimer <= 0) this.dropShield();
+         }
+@@ -394,12 +407,16 @@ export class Player {
+         const inBlast = dist < e.radius;
+ 
+         // The shield covers us from enemy splash damage too.
+-        if (!own && inBlast && this.shieldHits > 0) {
+-            this.hitShield();
++        if (!own && inBlast && this.shieldHp > 0) {
++            this.hitShield(e.damage * (1 - dist / e.radius));
+             return;
+         }
+ 
+-        if (!own && inBlast && ROCKETS[e.kind].ice) this.freeze();
++        if (!own && inBlast) {
++            const { ice, zap } = ROCKETS[e.kind];
++            if (ice) this.freeze();
++            if (zap) this.drainEnergy(zap.burst);
++        }
+ 
+         // Stuck in ice: blasts can still hurt, but can't move us.
+         if (!this.isFrozen && (!own || e.selfKnock)) {
+@@ -520,8 +537,10 @@ export class Player {
+                 `${this.roadKind.toUpperCase()} ROAD ${Math.ceil(this.roadTimer)}s`,
+             );
+         }
+-        if (this.shieldHits > 0) {
+-            active.push(`SHIELD x${this.shieldHits}`);
++        if (this.shieldHp > 0) {
++            active.push(
++                `SHIELD ${Math.ceil((this.shieldHp / this.shieldMax) * 100)}%`,
++            );
+         }
+         if (active.length) lines.push(active.join("  "));
+ 
+@@ -794,7 +813,7 @@ export class Player {
+ 
+         // Standing in an enemy's fire road burns.
+         if (
+-            this.shieldHits === 0 &&
++            this.shieldHp === 0 &&
+             GlideRoadBuilder.burnAt(
+                 this.physics.position,
+                 42,

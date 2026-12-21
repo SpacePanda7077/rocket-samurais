@@ -269,6 +269,20 @@ export class Physics {
         this.velocity.y = Math.max(-1500, this.velocity.y + ny * force);
     }
 
+    /**
+     * Stop dead (frozen in ice): drop off any rail, lose all sideways speed
+     * and don't grab a rail for `seconds`. Gravity still applies.
+     */
+    halt(seconds: number) {
+        if (this.grind) this.exitGrind();
+        this.velocity.x = 0;
+        this.velocity.y = Math.max(0, this.velocity.y);
+        this.momentumX = 0;
+        this.airLocked = false;
+        this.lockedVelX = 0;
+        this.grindCooldown = seconds;
+    }
+
     /** Put the player back at (x, y) with no speed (respawn). */
     teleport(x: number, y: number) {
         this.grind = null;
