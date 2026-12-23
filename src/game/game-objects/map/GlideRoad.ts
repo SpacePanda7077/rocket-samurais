@@ -504,6 +504,14 @@ export class GlideRoadBuilder {
         }
     }
 
+    /** Change the colours of normal roads (cosmetics). `animated` redraws every frame. */
+    restyle({ color, glow }: { color: number; glow: number }, animated = false) {
+        if (color === this.color && glow === this.glowColor) return;
+        this.color = color;
+        this.glowColor = glow;
+        if (animated || this.roads.length) this.dirty = true;
+    }
+
     private draw() {
         this.graphics.clear();
         const roads = this.roads.filter((r) => r.segments.length > 0);

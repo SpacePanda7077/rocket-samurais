@@ -1,3 +1,4 @@
+import { profile } from "../profile";
 import { Scene } from "phaser";
 import { EventBus } from "../EventBus";
 import { init } from "@dimforge/rapier2d-compat";
@@ -30,6 +31,13 @@ export class Boot extends Scene {
 
     async start() {
         await init().then(() => {
+            // Someone sent a friend link (?room=...): go straight into that game.
+            const joinId = new URLSearchParams(location.search).get("room");
+            if (joinId) {
+                history.replaceState(null, "", location.pathname);
+                this.scene.start("Multiplayer", { color: profile.tint(0), joinId });
+                return;
+            }
             const isFirstUser = this.isFirstTimeUser();
             if (isFirstUser) {
                 this.scene.start("tutorial");

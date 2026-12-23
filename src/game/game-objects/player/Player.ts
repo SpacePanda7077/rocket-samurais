@@ -1,3 +1,4 @@
+import { roadColors, skinTint, type RoadDef, type SkinDef } from "../../../../server/src/sim/cosmetics";
 import { World } from "@dimforge/rapier2d-compat";
 import { GameObjects, Math as PMath, Scene } from "phaser";
 import { Physics } from "./Physics";
@@ -48,6 +49,10 @@ export interface PlayerOptions {
     rockets?: RocketManager;
     /** Body colour. */
     color?: number;
+    /** Cosmetics: an animated skin changes the tint every frame. */
+    skin?: SkinDef;
+    /** Look of this character's normal glide road. */
+    road?: RoadDef;
     /**
      * Falling below this y (in pixels) kills the player, who then respawns.
      * Use the bottom of the map plus a margin, e.g. map.heightInPixels + 200.
@@ -179,6 +184,8 @@ export class Player {
             .setScale(0.3)
             .play("run")
             .setTint(options?.color ?? 0xffffff);
+        this.skin = options?.skin;
+        this.roadStyle = options?.road;
 
         this.launcher = this.scene.add
             .rectangle(0, 0, 300, 50, 0xfff000)
@@ -516,12 +523,25 @@ export class Player {
     // ----------------------------------------------------------------- draw
 
     sync() {
+        this.applyCosmetics();
         if (this.dead) return;
         const position = this.physics.position;
         this.body.setPosition(position.x, position.y);
         this.body.setRotation(this.physics.tilt);
         this.drawBars(position);
         this.drawPowerText(position);
+    }
+
+    private skin?: SkinDef;
+    private roadStyle?: RoadDef;
+
+    /** Animated skins and roads change a little every frame. */
+    private applyCosmetics() {
+        const t = this.scene.time.now / 1000;
+        if (this.skin?.anim) this.sprite.setTint(skinTint(this.skin, t));
+        if (this.roadStyle) {
+            this.glideRoadBuilder.restyle(roadColors(this.roadStyle, t), !!this.roadStyle.anim);
+        }
     }
 
     /** What is running now, and the items waiting in your slots. */
@@ -708,6 +728,9 @@ export class Player {
     // --------------------------------------------------------------- update
 
     update(dt: number, move_input: FullInput) {
+        // A pressed power-up slot (keys 1-3 or a tap on a touch slot).
+        if (move_input.useItemSlot !== undefined) this.useItem(move_input.useItemSlot);
+
         // Frozen solid: every control is ignored until the ice breaks.
         if (this.isFrozen) {
             move_input = {

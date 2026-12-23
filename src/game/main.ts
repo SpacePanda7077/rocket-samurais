@@ -4,6 +4,7 @@ import { Game as MainGame } from "./scenes/Game";
 import { AUTO, Game, Scale, Types } from "phaser";
 import { TutorialScene } from "./scenes/TutorialScene";
 import { Menu } from "./scenes/Menu";
+import { Multiplayer } from "./scenes/Multiplayer";
 
 // Find out more information about the Game Config at:
 // https://docs.phaser.io/api-documentation/typedef/types-core#gameconfig
@@ -17,7 +18,7 @@ const config: Types.Core.GameConfig = {
     },
     parent: "game-container",
     backgroundColor: "#028af8",
-    scene: [Boot, Menu, TutorialScene, MainGame],
+    scene: [Boot, Menu, TutorialScene, MainGame, Multiplayer],
     plugins: {
         // installs add.skeleton() and load.skeleton()
         scene: [

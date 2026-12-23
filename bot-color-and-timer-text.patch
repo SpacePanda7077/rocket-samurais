@@ -1,0 +1,100 @@
+diff --git a/server/src/rooms/GameRoom.ts b/server/src/rooms/GameRoom.ts
+index 8c2a9af..5bc5986 100644
+--- a/server/src/rooms/GameRoom.ts
++++ b/server/src/rooms/GameRoom.ts
+@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
+ import { Room, type Client } from "@colyseus/core";
+ import { init as initRapier } from "@dimforge/rapier2d-compat";
+ import { GameWorld, type Entrant } from "../sim/GameWorld";
++import { randomBotColor } from "../sim/colors";
+ import type { TiledMap } from "../sim/Map";
+ import type { FullInput } from "../sim/Controls";
+ import { GameState, PickupState, PlayerState, RocketState } from "./schema";
+@@ -129,6 +130,11 @@ export class GameRoom extends Room {
+         const entrants: Entrant[] = this.clients.map((c) => ({ id: c.sessionId }));
+         if (withBot) entrants.push({ id: "bot", bot: true });
+         this.botMatch = withBot;
++        // A new random colour each match, never close to the human's.
++        if (withBot) {
++            const taken = this.clients.map((c) => this.colors.get(c.sessionId) ?? 0xffffff);
++            this.colors.set("bot", randomBotColor(taken));
++        }
+         // A match against a bot isn't open to newcomers; they get their own room.
+         if (withBot) this.lock();
+ 
+diff --git a/server/src/sim/colors.ts b/server/src/sim/colors.ts
+new file mode 100644
+index 0000000..eaaf08f
+--- /dev/null
++++ b/server/src/sim/colors.ts
+@@ -0,0 +1,20 @@
++const hsvToRgb = (h: number, s: number, v: number) => {
++    const f = (n: number) => {
++        const k = (n + h / 60) % 6;
++        return v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
++    };
++    return (Math.round(f(5) * 255) << 16) | (Math.round(f(3) * 255) << 8) | Math.round(f(1) * 255);
++};
++
++const distance = (a: number, b: number) =>
++    Math.hypot((a >> 16) - (b >> 16), ((a >> 8) & 255) - ((b >> 8) & 255), (a & 255) - (b & 255));
++
++/** A bright random colour that doesn't look like any of the colours in `avoid`. */
++export function randomBotColor(avoid: number[] = []) {
++    let color = 0;
++    for (let i = 0; i < 30; i++) {
++        color = hsvToRgb(Math.random() * 360, 0.6 + Math.random() * 0.35, 0.95);
++        if (avoid.every((a) => distance(color, a) > 120)) break;
++    }
++    return color;
++}
+diff --git a/server/test/room.test.ts b/server/test/room.test.ts
+index a93cf64..322507a 100644
+--- a/server/test/room.test.ts
++++ b/server/test/room.test.ts
+@@ -16,6 +16,7 @@ assert.ok(solo.state.searchLeft > 0.5 && solo.state.searchLeft < 2);
+ await wait(2000);
+ assert.equal(solo.state.phase, "playing");
+ assert.ok(solo.state.players.has("bot"), "bot joined when the timer ended");
++assert.ok(solo.state.players.get("bot").color > 0, "bot has its own colour");
+ await solo.leave();
+ 
+ // 2. Two people: a real match starts at once, no bot. Rematch needs BOTH of them.
+diff --git a/src/game/scenes/Game.ts b/src/game/scenes/Game.ts
+index d55be03..225e247 100644
+--- a/src/game/scenes/Game.ts
++++ b/src/game/scenes/Game.ts
+@@ -1,3 +1,4 @@
++import { randomBotColor } from "../../../server/src/sim/colors";
+ import { Scene, Math as PMath } from "phaser";
+ import { EventBus } from "../EventBus";
+ import { World } from "@dimforge/rapier2d-compat";
+@@ -112,7 +113,12 @@ export class Game extends Scene {
+             new GlideRoadBuilder(this, this.world),
+             startB.x,
+             startB.y,
+-            { rockets: this.rockets, killY, personality: "balanced" },
++            {
++                rockets: this.rockets,
++                killY,
++                personality: "balanced",
++                color: randomBotColor([this.color]),
++            },
+         );
+         // Respawn at a random spawn point that is not right next to the other one.
+         const pickSpawn = (other: () => { x: number; y: number }) => () => {
+diff --git a/src/game/scenes/Multiplayer.ts b/src/game/scenes/Multiplayer.ts
+index 3604d2c..ac002bf 100644
+--- a/src/game/scenes/Multiplayer.ts
++++ b/src/game/scenes/Multiplayer.ts
+@@ -325,9 +325,7 @@ export class Multiplayer extends Scene {
+         this.search
+             .setPosition(cam.width / 2, cam.height / 2)
+             .setText(
+-                `LOOKING FOR AN OPPONENT...\n\n${
+-                    left > 0 ? `A BOT JOINS IN ${left}` : "STARTING..."
+-                }\n\nESC TO CANCEL`,
++                `LOOKING FOR AN OPPONENT...\n\n${left > 0 ? left : "STARTING..."}\n\nESC TO CANCEL`,
+             );
+     }
+ 

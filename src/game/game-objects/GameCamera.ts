@@ -141,8 +141,9 @@ export class GameCamera {
         const hiX = minX + halfW;
         const loY = maxY - halfH;
         const hiY = minY + halfH;
-        const targetX = loX <= hiX ? PMath.Clamp(baseX, loX, hiX) : baseX;
-        const targetY = loY <= hiY ? PMath.Clamp(baseY, loY, hiY) : baseY;
+        const blend = this.viewHeight * 0.15;
+        const targetX = this.fitCentre(baseX, loX, hiX, blend);
+        const targetY = this.fitCentre(baseY, loY, hiY, blend);
 
         // Ease towards it (frame-rate independent).
         if (instant) {
@@ -161,6 +162,22 @@ export class GameCamera {
 
         cam.setZoom(this.zoom);
         cam.centerOn(this.cx, this.cy);
+    }
+
+    /**
+     * Where to put the centre so everyone stays in view: the main character's
+     * position, pushed into [lo, hi] (the centres that keep the whole box on
+     * screen). While zooming, the box fits only just, so lo and hi are almost
+     * equal, and a hard "fits / doesn't fit" switch there flips back and forth
+     * every frame. Instead, the more the box overflows, the more the answer
+     * slides from "keep everyone in view" to "stay on the main character",
+     * so it changes smoothly.
+     */
+    private fitCentre(base: number, lo: number, hi: number, blend: number) {
+        if (lo <= hi) return PMath.Clamp(base, lo, hi);
+        const overflow = PMath.Clamp((lo - hi) / blend, 0, 1);
+        const squeezed = PMath.Clamp(base, hi, lo);
+        return squeezed + (base - squeezed) * overflow;
     }
 
     /** Keep the view inside the map; if the view is bigger than the map, centre it. */

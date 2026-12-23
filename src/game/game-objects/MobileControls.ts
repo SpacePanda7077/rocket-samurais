@@ -311,7 +311,7 @@ export class MobileControls {
         const cam = this.scene.cameras.main;
         const L = this.layout();
         const g = this.gfx;
-        const dt = this.scene.game.loop.delta / 1000;
+        const dt = Math.min(this.scene.game.loop.rawDelta, 50) / 1000;
 
         // The game camera zooms in and out. Undo that for the controls so
         // they stay put and the same size on screen.

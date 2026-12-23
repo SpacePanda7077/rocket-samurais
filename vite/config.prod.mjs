@@ -21,6 +21,8 @@ const phasermsg = () => {
 
 export default defineConfig({
     base: "./",
+    // server/src is shared with the client: keep a single copy of rapier.
+    resolve: { dedupe: ["@dimforge/rapier2d-compat"] },
     plugins: [react(), phasermsg(), tailwindcss()],
     logLevel: "warning",
     build: {

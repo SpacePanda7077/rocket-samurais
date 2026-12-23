@@ -1,0 +1,27 @@
+{
+  "name": "rocket-samurais-server",
+  "version": "1.0.0",
+  "scripts": {
+    "test:predict": "tsx test/predict.test.ts",
+    "test": "tsx test/sim.test.ts",
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc",
+    "test:room": "tsx test/room.test.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@colyseus/core": "^0.18.30",
+    "@colyseus/schema": "^5.0.53",
+    "@colyseus/ws-transport": "^0.18.5",
+    "@dimforge/rapier2d-compat": "^0.21.0",
+    "colyseus": "^0.18.12"
+  },
+  "devDependencies": {
+    "@colyseus/sdk": "^0.18.10",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "5.9"
+  },
+  "private": true
+}

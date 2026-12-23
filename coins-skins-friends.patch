@@ -1,0 +1,1137 @@
+diff --git a/server/README.md b/server/README.md
+index 6fbcf34..6a2af2d 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -21,6 +21,10 @@ The `bot` option is taken from whoever creates the room. A match restarts when s
+ ## Client prediction and reconciliation
+ `src/client/Prediction.ts` runs the same movement code as the server in the browser. Every 60 Hz tick the client sends a numbered `input` and predicts it at once. The server applies one input per tick and, 30 times a second, sends `"me"` (its state, all roads and the last input it used). The client rewinds to that state, replays the inputs the server hasn't seen and fades any difference away. A client can only claim back ticks in which it was starved, so it cannot speed-hack. `npm run test:predict` checks it against a running server with fake lag.
+ 
++## Friends rooms and cosmetics
++- `client.create("rocket", { friends: true })` makes a private room: strangers are never matched into it and no bot joins. Share `?room=<roomId>` and the other player opens it with `client.joinById(roomId)`. A room holds two players.
++- On join a client may send `skin` and `road` (ids from `src/sim/cosmetics.ts`). Unknown ids fall back to the defaults. They are only for show: the server copies them into `players[id].skin` and `.roadStyle` so the opponent can draw them.
++
+ ## Client to server
+     room.send("input", { seq, horizontal: -1 | 0 | 1, jump: true, glide: false, shoot: false, aimX, aimY, steerX?, steerY? });
+ 
+diff --git a/server/src/rooms/GameRoom.ts b/server/src/rooms/GameRoom.ts
+index 9af8e0c..d0279fb 100644
+--- a/server/src/rooms/GameRoom.ts
++++ b/server/src/rooms/GameRoom.ts
+@@ -3,6 +3,7 @@ import { Room, type Client } from "@colyseus/core";
+ import { init as initRapier } from "@dimforge/rapier2d-compat";
+ import { GameWorld, type Entrant } from "../sim/GameWorld";
+ import { randomBotColor } from "../sim/colors";
++import { ROADS, findRoad, findSkin } from "../sim/cosmetics";
+ import type { TiledMap } from "../sim/Map";
+ import type { FullInput } from "../sim/Controls";
+ import { GameState, PickupState, PlayerState, RocketState } from "./schema";
+@@ -36,14 +37,20 @@ export class GameRoom extends Room {
+     private game?: GameWorld;
+     private links = new Map<string, Link>();
+     private colors = new Map<string, number>();
++    private looks = new Map<string, { skin: string; road: string }>();
++    private friends = false;
+     private withBot = true;
+     private searchSeconds = SEARCH_SECONDS;
+     private botMatch = false;
+     private matchSeconds = 120;
+     private ticks = 0;
+ 
+-    async onCreate(options: { bot?: boolean; searchSeconds?: number; matchSeconds?: number } = {}) {
+-        this.withBot = options.bot !== false;
++    async onCreate(options: { bot?: boolean; searchSeconds?: number; matchSeconds?: number; friends?: boolean } = {}) {
++        this.friends = options.friends === true;
++        this.state.friends = this.friends;
++        // A friends room is only reachable with its link, and never gets a bot.
++        if (this.friends) this.setPrivate(true);
++        this.withBot = options.bot !== false && !this.friends;
+         this.searchSeconds = num(options.searchSeconds, SEARCH_SECONDS);
+         this.matchSeconds = num(options.matchSeconds, 120);
+         this.state.phase = "searching";
+@@ -89,8 +96,12 @@ export class GameRoom extends Room {
+         this.setFixedTimestep(({ dt }) => this.tick(dt), TICK_RATE);
+     }
+ 
+-    onJoin(client: Client, options: { color?: number } = {}) {
++    onJoin(client: Client, options: { color?: number; skin?: string; road?: string } = {}) {
+         this.links.set(client.sessionId, { queue: [], ack: 0, starved: 0, credit: 0 });
++        // Cosmetics are only for show, so unknown ids simply fall back to the default.
++        const skin = findSkin(options.skin)?.id ?? "classic";
++        const road = findRoad(options.road)?.id ?? "ice";
++        this.looks.set(client.sessionId, { skin, road });
+         this.colors.set(client.sessionId, num(options.color, 0xffffff));
+         if (this.clients.length >= 2) this.startMatch(false);
+         else this.enterSearching();
+@@ -136,6 +147,7 @@ export class GameRoom extends Room {
+         if (withBot) {
+             const taken = this.clients.map((c) => this.colors.get(c.sessionId) ?? 0xffffff);
+             this.colors.set("bot", randomBotColor(taken));
++            this.looks.set("bot", { skin: "", road: ROADS[Math.floor(Math.random() * ROADS.length)].id });
+         }
+         // A match against a bot isn't open to newcomers; they get their own room.
+         if (withBot) this.lock();
+@@ -152,7 +164,11 @@ export class GameRoom extends Room {
+         this.state.pickups.clear();
+         for (const e of entrants) {
+             const color = this.colors.get(e.id) ?? 0x3355ff;
+-            this.state.players.set(e.id, new PlayerState().assign({ color, ready: false }));
++            const look = this.looks.get(e.id) ?? { skin: "", road: "ice" };
++            this.state.players.set(
++                e.id,
++                new PlayerState().assign({ color, ready: false, skin: look.skin, roadStyle: look.road }),
++            );
+         }
+         for (const p of this.game.pickups.pickups) {
+             this.state.pickups.push(new PickupState().assign({ x: p.x, y: p.y, active: true }));
+diff --git a/server/src/rooms/schema.ts b/server/src/rooms/schema.ts
+index cdea4f0..8e6d110 100644
+--- a/server/src/rooms/schema.ts
++++ b/server/src/rooms/schema.ts
+@@ -2,6 +2,9 @@ import { schema, t, type SchemaType } from "@colyseus/schema";
+ 
+ export const PlayerState = schema({
+     color: t.number(),
++    /** Cosmetics (ids from sim/cosmetics.ts) shown to the other player. */
++    skin: t.string(),
++    roadStyle: t.string(),
+     x: t.number(),
+     y: t.number(),
+     tilt: t.number(),
+@@ -44,6 +47,8 @@ export const GameState = schema({
+     over: t.boolean(),
+     /** "searching" (waiting for an opponent), "playing" or "over". */
+     phase: t.string(),
++    /** A private room made with "play with friends": nobody is matched in, no bot. */
++    friends: t.boolean(),
+     /** Seconds until a bot is added while searching. */
+     searchLeft: t.number(),
+     /** Goes up every time a new match starts. */
+diff --git a/server/src/sim/cosmetics.ts b/server/src/sim/cosmetics.ts
+new file mode 100644
+index 0000000..9da2132
+--- /dev/null
++++ b/server/src/sim/cosmetics.ts
+@@ -0,0 +1,85 @@
++/**
++ * Everything players can buy. Shared by the client (menu, drawing) and the
++ * server (which only checks that an id exists, so it can tell other players).
++ */
++export type Anim = "pulse" | "flash" | "rainbow";
++
++export interface SkinDef {
++    id: string;
++    name: string;
++    price: number;
++    /** Tint of the character. "classic" uses the player's own colour instead. */
++    color: number;
++    anim?: Anim;
++    /** Second colour for "pulse" and "flash". */
++    alt?: number;
++}
++
++export interface RoadDef {
++    id: string;
++    name: string;
++    price: number;
++    color: number;
++    glow: number;
++    anim?: Anim;
++    altColor?: number;
++    altGlow?: number;
++}
++
++export const SKINS: SkinDef[] = [
++    { id: "classic", name: "Classic", price: 0, color: 0xffffff },
++    { id: "crimson", name: "Crimson", price: 200, color: 0xff3b3b },
++    { id: "ocean", name: "Ocean", price: 200, color: 0x2e9bff },
++    { id: "jungle", name: "Jungle", price: 200, color: 0x3ddc84 },
++    { id: "sunset", name: "Sunset", price: 300, color: 0xff9a3c },
++    { id: "violet", name: "Violet", price: 300, color: 0xb05cff },
++    { id: "ember", name: "Ember", price: 500, color: 0xff3b1a, alt: 0xffc23c, anim: "pulse" },
++    { id: "gold", name: "Gold", price: 600, color: 0xffd23c, alt: 0xffffff, anim: "pulse" },
++    { id: "neon", name: "Neon", price: 800, color: 0xff4cf0, alt: 0x4cfff0, anim: "flash" },
++    { id: "rainbow", name: "Rainbow", price: 1200, color: 0xffffff, anim: "rainbow" },
++];
++
++export const ROADS: RoadDef[] = [
++    { id: "ice", name: "Ice", price: 0, color: 0x9fe8ff, glow: 0x4cc9f0 },
++    { id: "lava", name: "Lava", price: 300, color: 0xff7a3c, glow: 0xff3b1a },
++    { id: "toxic", name: "Toxic", price: 300, color: 0x9dff6a, glow: 0x2bd62b },
++    { id: "royal", name: "Royal", price: 300, color: 0xc79bff, glow: 0x8a4dff },
++    { id: "shadow", name: "Shadow", price: 400, color: 0x9a9ab4, glow: 0x1c1c2a },
++    { id: "gold", name: "Gold", price: 600, color: 0xffe27a, glow: 0xffb400 },
++    { id: "candy", name: "Candy", price: 800, color: 0xff7ad9, glow: 0xff2bb0, altColor: 0x7affff, altGlow: 0x2bd6ff, anim: "flash" },
++    { id: "rainbow", name: "Rainbow", price: 1200, color: 0xffffff, glow: 0xffffff, anim: "rainbow" },
++];
++
++export const findSkin = (id: unknown) => SKINS.find((s) => s.id === id);
++export const findRoad = (id: unknown) => ROADS.find((r) => r.id === id);
++
++const mix = (a: number, b: number, k: number) => {
++    const ch = (s: number) => Math.round(((a >> s) & 255) + (((b >> s) & 255) - ((a >> s) & 255)) * k);
++    return (ch(16) << 16) | (ch(8) << 8) | ch(0);
++};
++
++const hue = (h: number, s: number, v: number) => {
++    const f = (n: number) => {
++        const k = (n + h * 6) % 6;
++        return v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
++    };
++    return (Math.round(f(5) * 255) << 16) | (Math.round(f(3) * 255) << 8) | Math.round(f(1) * 255);
++};
++
++/** The colour for time `t` (seconds): animated ones change with it. */
++function animate(anim: Anim | undefined, base: number, alt: number | undefined, t: number, rainbowSat = 0.55) {
++    if (anim === "rainbow") return hue((t * 0.35) % 1, rainbowSat, 1);
++    if (anim === "pulse") return mix(base, alt ?? 0xffffff, 0.5 + 0.5 * Math.sin(t * 4));
++    if (anim === "flash") return Math.floor(t * 3) % 2 ? (alt ?? base) : base;
++    return base;
++}
++
++export const skinTint = (skin: SkinDef, t: number) => animate(skin.anim, skin.color, skin.alt, t);
++
++export function roadColors(road: RoadDef, t: number) {
++    if (!road.anim) return { color: road.color, glow: road.glow };
++    return {
++        color: animate(road.anim, road.color, road.altColor, t),
++        glow: animate(road.anim, road.glow, road.altGlow, t, 0.9),
++    };
++}
+diff --git a/server/test/room.test.ts b/server/test/room.test.ts
+index 322507a..d7883f7 100644
+--- a/server/test/room.test.ts
++++ b/server/test/room.test.ts
+@@ -50,5 +50,26 @@ await b.leave();
+ await wait(400);
+ assert.equal(a.state.phase, "searching");
+ await a.leave();
++// 4. Friends room: private (strangers are never matched into it), no bot, joined by id.
++const fa = quiet(await client.create<any>("rocket", { friends: true, searchSeconds: 1, skin: "rainbow", road: "lava" }));
++await wait(300);
++assert.equal(fa.state.friends, true);
++const stranger = quiet(await client.joinOrCreate<any>("rocket", { searchSeconds: 30 }));
++assert.notEqual(stranger.roomId, fa.roomId, "Online never lands in a friends room");
++await stranger.leave();
++await wait(1500);
++assert.equal(fa.state.phase, "searching", "no bot after the timer in a friends room");
++const fb = quiet(await client.joinById<any>(fa.roomId, { skin: "nonsense", road: "gold" }));
++await wait(500);
++assert.equal(fa.state.phase, "playing");
++assert.ok(!fa.state.players.has("bot"));
++assert.equal(fa.state.players.get(fa.sessionId).skin, "rainbow");
++assert.equal(fa.state.players.get(fa.sessionId).roadStyle, "lava");
++assert.equal(fa.state.players.get(fb.sessionId).skin, "classic", "unknown skin falls back");
++assert.equal(fb.state.players.get(fa.sessionId).roadStyle, "lava", "the friend sees my road style");
++let full = false;
++try { await client.joinById<any>(fa.roomId, {}); } catch { full = true; }
++assert.ok(full, "a third person cannot join");
++await fb.leave(); await fa.leave();
+ console.log("room OK");
+ process.exit(0);
+diff --git a/src/components/Locker.tsx b/src/components/Locker.tsx
+new file mode 100644
+index 0000000..4f55c43
+--- /dev/null
++++ b/src/components/Locker.tsx
+@@ -0,0 +1,133 @@
++import { useEffect, useState, useSyncExternalStore } from "react";
++import { profile, ROADS, SKINS, roadColors, skinTint } from "../game/profile";
++
++const hex = (c: number) => "#" + c.toString(16).padStart(6, "0");
++
++/** Re-render ~20 times a second, so animated skins and roads move in their previews. */
++function useClock() {
++    const [t, setT] = useState(0);
++    useEffect(() => {
++        const id = setInterval(() => setT(performance.now() / 1000), 50);
++        return () => clearInterval(id);
++    }, []);
++    return t;
++}
++
++function Coin({ n, dim }: { n: number; dim?: boolean }) {
++    return (
++        <span className={`inline-flex items-center gap-1 ${dim ? "opacity-50" : ""}`}>
++            <span className="inline-block w-[0.8em] h-[0.8em] rounded-full bg-[#ffd23c] border-2 border-[#b8860b]" />
++            {n}
++        </span>
++    );
++}
++
++export function CoinChip() {
++    const { coins } = useSyncExternalStore(profile.subscribe, profile.get);
++    return (
++        <div className="absolute top-2 right-3 pointer-events-none bg-black/60 rounded-full px-3 py-1 text-[clamp(14px,2vw,22px)] font-bold text-[#ffd23c]">
++            <Coin n={coins} />
++        </div>
++    );
++}
++
++export default function Locker({ onClose }: { onClose: () => void }) {
++    const p = useSyncExternalStore(profile.subscribe, profile.get);
++    const [tab, setTab] = useState<"skin" | "road">("skin");
++    const t = useClock();
++
++    const items = tab === "skin" ? SKINS : ROADS;
++    const owned = tab === "skin" ? p.ownedSkins : p.ownedRoads;
++    const equipped = tab === "skin" ? p.skin : p.road;
++
++    return (
++        <div className="absolute inset-0 bg-[#10162a]/95 pointer-events-auto flex flex-col text-white font-bold">
++            <div className="flex items-center gap-3 px-4 py-2 border-b-2 border-[#ffce64]/60">
++                <div className="text-[clamp(18px,3vw,30px)]">LOCKER</div>
++                <div className="flex gap-2 ml-2 text-[clamp(12px,1.8vw,18px)]">
++                    {(["skin", "road"] as const).map((k) => (
++                        <button
++                            key={k}
++                            onClick={() => setTab(k)}
++                            className={`px-3 py-1 rounded-md ${tab === k ? "bg-[#ffce64] text-black" : "bg-white/10"}`}
++                        >
++                            {k === "skin" ? "Skins" : "Glide roads"}
++                        </button>
++                    ))}
++                </div>
++                <div className="ml-auto text-[#ffd23c] text-[clamp(14px,2vw,22px)]">
++                    <Coin n={p.coins} />
++                </div>
++                <button onClick={onClose} className="px-3 py-1 rounded-md bg-[#3a6fd8] text-[clamp(12px,1.8vw,18px)]">
++                    Back
++                </button>
++            </div>
++
++            <div className="flex-1 overflow-y-auto p-3 grid gap-3 content-start grid-cols-[repeat(auto-fill,minmax(130px,1fr))]">
++                {items.map((item) => {
++                    const isOwned = owned.includes(item.id);
++                    const isOn = equipped === item.id;
++                    const afford = p.coins >= item.price;
++                    const isClassic = tab === "skin" && item.id === "classic";
++
++                    // What it looks like (animated ones move).
++                    const preview =
++                        tab === "skin"
++                            ? (() => {
++                                  const c = isClassic ? p.customColor : skinTint(item as (typeof SKINS)[number], t);
++                                  return <div className="w-14 h-14 rounded-full border-4 border-white/80" style={{ background: hex(c), boxShadow: `0 0 14px ${hex(c)}` }} />;
++                              })()
++                            : (() => {
++                                  const c = roadColors(item as (typeof ROADS)[number], t);
++                                  return (
++                                      <div className="w-full h-14 flex items-center">
++                                          <div
++                                              className="w-full h-[6px] rounded-full"
++                                              style={{ background: hex(c.color), boxShadow: `0 0 10px 4px ${hex(c.glow)}88, 0 0 0 1px #fff8 inset` }}
++                                          />
++                                      </div>
++                                  );
++                              })();
++
++                    return (
++                        <div key={item.id} className={`rounded-xl p-3 flex flex-col items-center gap-2 bg-white/5 border-2 ${isOn ? "border-[#66ff99]" : "border-white/10"}`}>
++                            {preview}
++                            <div className="text-[clamp(12px,1.6vw,16px)]">{item.name}</div>
++                            {isClassic && (
++                                <input
++                                    aria-label="Classic colour"
++                                    type="color"
++                                    value={hex(p.customColor)}
++                                    onChange={(e) => {
++                                        profile.setCustomColor(parseInt(e.target.value.slice(1), 16));
++                                        profile.equip("skin", "classic");
++                                    }}
++                                    className="w-full h-7 bg-transparent"
++                                />
++                            )}
++                            {isOwned ? (
++                                <button
++                                    disabled={isOn}
++                                    onClick={() => profile.equip(tab, item.id)}
++                                    className={`w-full py-1 rounded-md text-[clamp(11px,1.5vw,15px)] ${isOn ? "bg-[#2e9e5b]" : "bg-[#3a6fd8]"}`}
++                                >
++                                    {isOn ? "Equipped" : "Equip"}
++                                </button>
++                            ) : (
++                                <button
++                                    disabled={!afford}
++                                    onClick={() => {
++                                        if (profile.buy(tab, item.id)) profile.equip(tab, item.id);
++                                    }}
++                                    className={`w-full py-1 rounded-md text-[clamp(11px,1.5vw,15px)] ${afford ? "bg-[#c98a00]" : "bg-white/10 text-white/60"}`}
++                                >
++                                    <Coin n={item.price} dim={!afford} />
++                                </button>
++                            )}
++                        </div>
++                    );
++                })}
++            </div>
++        </div>
++    );
++}
+diff --git a/src/components/Menu.tsx b/src/components/Menu.tsx
+index 10999b8..3938371 100644
+--- a/src/components/Menu.tsx
++++ b/src/components/Menu.tsx
+@@ -1,10 +1,12 @@
+ import { Sketch } from "@uiw/react-color";
+ import { useEffect, useState } from "react";
+ import { EventBus } from "../game/EventBus";
++import Locker, { CoinChip } from "./Locker";
+ 
+ export default function Menu_Ui() {
+     const [hex, setHex] = useState("#ffffff");
+     const [show, setShow] = useState(false);
++    const [locker, setLocker] = useState(false);
+     // Shrink the colour picker on small screens so it always fits.
+     const [fit, setFit] = useState(1);
+     useEffect(() => {
+@@ -58,6 +60,14 @@ export default function Menu_Ui() {
+                         Online
+                     </button>
+                 </div>
++                <div className="w-full flex flex-col justify-center items-center hover:scale-120">
++                    <button onClick={() => EventBus.emit("play-friends")}>
++                        Friends
++                    </button>
++                </div>
++                <div className="w-full flex flex-col justify-center items-center hover:scale-120">
++                    <button onClick={() => setLocker(true)}>Locker</button>
++                </div>
+                 {show && (
+                     <div
+                         className="absolute left-full top-full -translate-y-full"
+@@ -85,6 +95,8 @@ export default function Menu_Ui() {
+                     </div>
+                 )}
+             </div>
++            <CoinChip />
++            {locker && <Locker onClose={() => setLocker(false)} />}
+         </div>
+     );
+ }
+diff --git a/src/game/game-objects/HudExtras.ts b/src/game/game-objects/HudExtras.ts
+index d6e7cb9..87a3f22 100644
+--- a/src/game/game-objects/HudExtras.ts
++++ b/src/game/game-objects/HudExtras.ts
+@@ -1,7 +1,7 @@
+ import { GameObjects, type Cameras, type Scene } from "phaser";
+ 
+ /** The game camera zooms; undo that so a HUD stays put and the same size (same trick as MobileControls). */
+-function pinToScreen(root: GameObjects.Container, cam: Cameras.Scene2D.Camera) {
++export function pinToScreen(root: GameObjects.Container, cam: Cameras.Scene2D.Camera) {
+     const z = cam.zoom || 1;
+     root.setScale(1 / z).setPosition((cam.width / 2) * (1 - 1 / z), (cam.height / 2) * (1 - 1 / z));
+ }
+@@ -95,6 +95,10 @@ export class SlotsHud {
+         }
+     }
+ 
++    setVisible(visible: boolean) {
++        this.root.setVisible(visible);
++    }
++
+     destroy() {
+         this.root.destroy();
+     }
+diff --git a/src/game/game-objects/MatchHud.ts b/src/game/game-objects/MatchHud.ts
+index 1579b6c..759210c 100644
+--- a/src/game/game-objects/MatchHud.ts
++++ b/src/game/game-objects/MatchHud.ts
+@@ -44,6 +44,9 @@ export class MatchHud {
+     private subText: GameObjects.Text;
+     private btnGfx: GameObjects.Graphics;
+     private againText: GameObjects.Text;
++    private rewardText: GameObjects.Text;
++    /** Lines of text in the reward block (0 = none); the end screen makes room for it. */
++    private rewardLines = 0;
+     private menuText: GameObjects.Text;
+     private fontSize = 0;
+ 
+@@ -79,6 +82,7 @@ export class MatchHud {
+         this.subText = mk().setOrigin(0.5).setVisible(false);
+         this.btnGfx = scene.add.graphics().setVisible(false);
+         this.againText = mk().setOrigin(0.5).setVisible(false);
++        this.rewardText = mk().setOrigin(0.5, 0).setVisible(false).setAlign("center").setColor("#ffd23c");
+         this.menuText = mk().setOrigin(0.5).setVisible(false);
+ 
+         this.root = scene.add
+@@ -90,6 +94,7 @@ export class MatchHud {
+                 this.subText,
+                 this.btnGfx,
+                 this.againText,
++                this.rewardText,
+                 this.menuText,
+             ])
+             .setScrollFactor(0)
+@@ -152,12 +157,23 @@ export class MatchHud {
+         }
+     }
+ 
++    /** Coins earned, shown under the score on the end screen. */
++    showReward(lines: string[], total: number) {
++        this.rewardLines = lines.length + 2;
++        this.rewardText.setText([...lines, `\nTOTAL  +${total} COINS`].join("\n")).setVisible(true);
++    }
++
+     /** Change the text of the end-screen "play again" button. */
+     setAgainLabel(text: string) {
+         if (this.over) this.againText.setText(text);
+     }
+ 
+     /** Where the two end-screen buttons sit, in screen pixels. */
++    /** Top of the end-screen block (title); moves up to make room for the coin lines. */
++    private blockTop(H: number, fs: number) {
++        return H * 0.38 - this.rewardLines * fs * 0.35;
++    }
++
+     private buttons() {
+         const cam = this.scene.cameras.main;
+         const W = cam.width;
+@@ -167,7 +183,7 @@ export class MatchHud {
+         const h = fs * 2;
+         const gap = fs * 0.8;
+         const side = w * 2 + gap < W * 0.92;
+-        const y = H * 0.38 + fs * 3.6;
++        const y = this.blockTop(H, fs) + fs * 3.6 + this.rewardLines * fs * 0.8;
+         const again = side
+             ? { x: W / 2 - gap / 2 - w, y, w, h }
+             : { x: W / 2 - w / 2, y, w, h };
+@@ -216,6 +232,7 @@ export class MatchHud {
+             this.subText.setFontSize(fs);
+             this.againText.setFontSize(Math.round(fs * 0.8));
+             this.menuText.setFontSize(Math.round(fs * 0.8));
++            this.rewardText.setFontSize(Math.round(fs * 0.6));
+         }
+ 
+         const secs = Math.ceil(this.timeLeft);
+@@ -232,8 +249,10 @@ export class MatchHud {
+             .setPosition(W / 2, 8 + fs * 1.3);
+ 
+         this.shade.setSize(W, H);
+-        this.titleText.setPosition(W / 2, H * 0.38);
+-        this.subText.setPosition(W / 2, H * 0.38 + fs * 2);
++        const top = this.blockTop(H, fs);
++        this.titleText.setPosition(W / 2, top);
++        this.subText.setPosition(W / 2, top + fs * 2);
++        this.rewardText.setPosition(W / 2, top + fs * 3.2);
+ 
+         if (this.over) {
+             const { again, menu } = this.buttons();
+diff --git a/src/game/game-objects/map/GlideRoad.ts b/src/game/game-objects/map/GlideRoad.ts
+index a68a668..3994429 100644
+--- a/src/game/game-objects/map/GlideRoad.ts
++++ b/src/game/game-objects/map/GlideRoad.ts
+@@ -504,6 +504,14 @@ export class GlideRoadBuilder {
+         }
+     }
+ 
++    /** Change the colours of normal roads (cosmetics). `animated` redraws every frame. */
++    restyle({ color, glow }: { color: number; glow: number }, animated = false) {
++        if (color === this.color && glow === this.glowColor) return;
++        this.color = color;
++        this.glowColor = glow;
++        if (animated || this.roads.length) this.dirty = true;
++    }
++
+     private draw() {
+         this.graphics.clear();
+         const roads = this.roads.filter((r) => r.segments.length > 0);
+diff --git a/src/game/game-objects/player/Player.ts b/src/game/game-objects/player/Player.ts
+index 31742c3..813ec0e 100644
+--- a/src/game/game-objects/player/Player.ts
++++ b/src/game/game-objects/player/Player.ts
+@@ -1,3 +1,4 @@
++import { roadColors, skinTint, type RoadDef, type SkinDef } from "../../../../server/src/sim/cosmetics";
+ import { World } from "@dimforge/rapier2d-compat";
+ import { GameObjects, Math as PMath, Scene } from "phaser";
+ import { Physics } from "./Physics";
+@@ -48,6 +49,10 @@ export interface PlayerOptions {
+     rockets?: RocketManager;
+     /** Body colour. */
+     color?: number;
++    /** Cosmetics: an animated skin changes the tint every frame. */
++    skin?: SkinDef;
++    /** Look of this character's normal glide road. */
++    road?: RoadDef;
+     /**
+      * Falling below this y (in pixels) kills the player, who then respawns.
+      * Use the bottom of the map plus a margin, e.g. map.heightInPixels + 200.
+@@ -179,6 +184,8 @@ export class Player {
+             .setScale(0.3)
+             .play("run")
+             .setTint(options?.color ?? 0xffffff);
++        this.skin = options?.skin;
++        this.roadStyle = options?.road;
+ 
+         this.launcher = this.scene.add
+             .rectangle(0, 0, 300, 50, 0xfff000)
+@@ -516,6 +523,7 @@ export class Player {
+     // ----------------------------------------------------------------- draw
+ 
+     sync() {
++        this.applyCosmetics();
+         if (this.dead) return;
+         const position = this.physics.position;
+         this.body.setPosition(position.x, position.y);
+@@ -524,6 +532,18 @@ export class Player {
+         this.drawPowerText(position);
+     }
+ 
++    private skin?: SkinDef;
++    private roadStyle?: RoadDef;
++
++    /** Animated skins and roads change a little every frame. */
++    private applyCosmetics() {
++        const t = this.scene.time.now / 1000;
++        if (this.skin?.anim) this.sprite.setTint(skinTint(this.skin, t));
++        if (this.roadStyle) {
++            this.glideRoadBuilder.restyle(roadColors(this.roadStyle, t), !!this.roadStyle.anim);
++        }
++    }
++
+     /** What is running now, and the items waiting in your slots. */
+     private drawPowerText(pos: P) {
+         const lines: string[] = [];
+diff --git a/src/game/net/PlayerView.ts b/src/game/net/PlayerView.ts
+index d64a63d..d50931d 100644
+--- a/src/game/net/PlayerView.ts
++++ b/src/game/net/PlayerView.ts
+@@ -18,6 +18,8 @@ export interface Pose {
+ export class PlayerView {
+     readonly body: GameObjects.Container;
+     private sprite;
++    /** Last colour applied, so we only touch the sprite when it changes. */
++    private tint = -1;
+     private launcher: GameObjects.Rectangle;
+     private ice: GameObjects.Rectangle;
+     private bubble: GameObjects.Arc;
+@@ -42,6 +44,12 @@ export class PlayerView {
+             .setDepth(101);
+     }
+ 
++    setTint(color: number) {
++        if (color === this.tint) return;
++        this.tint = color;
++        this.sprite.setTint(color);
++    }
++
+     update(p: Pose, label: string) {
+         this.body.setPosition(p.x, p.y).setRotation(p.tilt).setVisible(!p.dead);
+         this.label.setText(label).setPosition(p.x, p.y - 90).setVisible(!p.dead);
+diff --git a/src/game/profile.ts b/src/game/profile.ts
+new file mode 100644
+index 0000000..cb179f4
+--- /dev/null
++++ b/src/game/profile.ts
+@@ -0,0 +1,154 @@
++import { ROADS, SKINS, findRoad, findSkin, roadColors, skinTint } from "../../server/src/sim/cosmetics";
++
++/**
++ * The player's wallet and wardrobe, kept in localStorage.
++ * Note: anything stored on the player's device can be edited by the player, so
++ * coins here are for fun, not for anything with real value.
++ */
++export interface ProfileState {
++    coins: number;
++    ownedSkins: string[];
++    ownedRoads: string[];
++    skin: string;
++    road: string;
++    /** Tint used by the "Classic" skin (the colour picker in the menu). */
++    customColor: number;
++    lastWinDay: string;
++    wins: number;
++    matches: number;
++}
++
++export interface Reward {
++    coins: number;
++    lines: string[];
++}
++
++const KEY = "rocket_samurais_profile_v1";
++const today = () => new Date().toISOString().slice(0, 10);
++
++const fresh = (): ProfileState => ({
++    coins: 0,
++    ownedSkins: ["classic"],
++    ownedRoads: ["ice"],
++    skin: "classic",
++    road: "ice",
++    customColor: 0xffffff,
++    lastWinDay: "",
++    wins: 0,
++    matches: 0,
++});
++
++function load(): ProfileState {
++    try {
++        const raw = JSON.parse(localStorage.getItem(KEY) ?? "null");
++        if (raw && typeof raw === "object") {
++            const s = { ...fresh(), ...raw } as ProfileState;
++            // Never trust what is stored: keep only things that exist.
++            s.ownedSkins = [...new Set(["classic", ...s.ownedSkins.filter((id) => findSkin(id))])];
++            s.ownedRoads = [...new Set(["ice", ...s.ownedRoads.filter((id) => findRoad(id))])];
++            if (!s.ownedSkins.includes(s.skin)) s.skin = "classic";
++            if (!s.ownedRoads.includes(s.road)) s.road = "ice";
++            s.coins = Math.max(0, Math.floor(Number(s.coins) || 0));
++            return s;
++        }
++    } catch {
++        // private mode or corrupt data: start fresh
++    }
++    return fresh();
++}
++
++type Listener = () => void;
++
++class Profile {
++    private state = load();
++    private listeners = new Set<Listener>();
++
++    /** The current data. A new object after every change (works with React's useSyncExternalStore). */
++    get = () => this.state;
++
++    subscribe = (fn: Listener) => {
++        this.listeners.add(fn);
++        return () => void this.listeners.delete(fn);
++    };
++
++    private set(patch: Partial<ProfileState>) {
++        this.state = { ...this.state, ...patch };
++        try {
++            localStorage.setItem(KEY, JSON.stringify(this.state));
++        } catch {
++            // storage full or blocked: keep playing, just don't save
++        }
++        this.listeners.forEach((fn) => fn());
++    }
++
++    buy(kind: "skin" | "road", id: string) {
++        const def = kind === "skin" ? findSkin(id) : findRoad(id);
++        const owned = kind === "skin" ? this.state.ownedSkins : this.state.ownedRoads;
++        if (!def || owned.includes(id) || this.state.coins < def.price) return false;
++        this.set({
++            coins: this.state.coins - def.price,
++            ...(kind === "skin" ? { ownedSkins: [...owned, id] } : { ownedRoads: [...owned, id] }),
++        });
++        return true;
++    }
++
++    equip(kind: "skin" | "road", id: string) {
++        const owned = kind === "skin" ? this.state.ownedSkins : this.state.ownedRoads;
++        if (!owned.includes(id)) return false;
++        this.set(kind === "skin" ? { skin: id } : { road: id });
++        return true;
++    }
++
++    setCustomColor(color: number) {
++        this.set({ customColor: color });
++    }
++
++    /** Coins for a finished match. Call once per match. */
++    award({ won, kills, vsBot }: { won: boolean; kills: number; vsBot: boolean }): Reward {
++        const lines: string[] = [];
++        // Matches against a bot pay half, so they can't be farmed.
++        const k = vsBot ? 0.5 : 1;
++        let coins = Math.max(1, Math.round(10 * k));
++        lines.push(`Match played  +${coins}`);
++        if (kills > 0) {
++            const c = Math.round(kills * 5 * k);
++            coins += c;
++            if (c > 0) lines.push(`${kills} ${kills === 1 ? "hit" : "hits"}  +${c}`);
++        }
++        if (won) {
++            const c = Math.round(25 * k);
++            coins += c;
++            lines.push(`Victory  +${c}`);
++            if (this.state.lastWinDay !== today()) {
++                coins += 50;
++                lines.push("First win of the day  +50");
++            }
++        }
++        this.set({
++            coins: this.state.coins + coins,
++            matches: this.state.matches + 1,
++            wins: this.state.wins + (won ? 1 : 0),
++            lastWinDay: won ? today() : this.state.lastWinDay,
++        });
++        return { coins, lines };
++    }
++
++    // ---- what to draw ----
++
++    get skinDef() {
++        return findSkin(this.state.skin) ?? SKINS[0];
++    }
++
++    get roadDef() {
++        return findRoad(this.state.road) ?? ROADS[0];
++    }
++
++    /** Tint of the equipped skin at time `t` (seconds), or of a skin being previewed. */
++    tint(t: number, skinId = this.state.skin) {
++        const def = findSkin(skinId) ?? SKINS[0];
++        return def.id === "classic" ? this.state.customColor : skinTint(def, t);
++    }
++}
++
++export const profile = new Profile();
++export { ROADS, SKINS, findRoad, findSkin, roadColors, skinTint };
+diff --git a/src/game/scenes/Boot.ts b/src/game/scenes/Boot.ts
+index 5cbdf99..7b1d103 100644
+--- a/src/game/scenes/Boot.ts
++++ b/src/game/scenes/Boot.ts
+@@ -1,3 +1,4 @@
++import { profile } from "../profile";
+ import { Scene } from "phaser";
+ import { EventBus } from "../EventBus";
+ import { init } from "@dimforge/rapier2d-compat";
+@@ -30,6 +31,13 @@ export class Boot extends Scene {
+ 
+     async start() {
+         await init().then(() => {
++            // Someone sent a friend link (?room=...): go straight into that game.
++            const joinId = new URLSearchParams(location.search).get("room");
++            if (joinId) {
++                history.replaceState(null, "", location.pathname);
++                this.scene.start("Multiplayer", { color: profile.tint(0), joinId });
++                return;
++            }
+             const isFirstUser = this.isFirstTimeUser();
+             if (isFirstUser) {
+                 this.scene.start("tutorial");
+diff --git a/src/game/scenes/Game.ts b/src/game/scenes/Game.ts
+index 21acd46..a4dd774 100644
+--- a/src/game/scenes/Game.ts
++++ b/src/game/scenes/Game.ts
+@@ -1,3 +1,4 @@
++import { profile, ROADS } from "../profile";
+ import { OpponentPointer, SlotsHud } from "../game-objects/HudExtras";
+ import { randomBotColor } from "../../../server/src/sim/colors";
+ import { Scene, Math as PMath } from "phaser";
+@@ -32,6 +33,7 @@ export class Game extends Scene {
+     crosshair: Phaser.GameObjects.Image;
+     color: number;
+     private botColor = 0x3355ff;
++    private awarded = false;
+     private slots?: SlotsHud;
+     private pointer: OpponentPointer;
+     clouds: Clouds;
+@@ -106,7 +108,13 @@ export class Game extends Scene {
+             new GlideRoadBuilder(this, this.world),
+             startA.x,
+             startA.y,
+-            { rockets: this.rockets, killY, color: this.color },
++            {
++                rockets: this.rockets,
++                killY,
++                color: profile.tint(0),
++                skin: profile.skinDef,
++                road: profile.roadDef,
++            },
+         );
+         this.input_ctrl = MobileControls.isTouchDevice()
+             ? new MobileControls(this, this.player)
+@@ -116,7 +124,8 @@ export class Game extends Scene {
+         this.slots = touch ? undefined : new SlotsHud(this, this.player);
+         // Small screens can't zoom out far enough, so point at a far-away bot.
+         this.pointer = new OpponentPointer(this, 1300, touch ? 150 : 44, touch ? 130 : 44);
+-        this.botColor = randomBotColor([this.color]);
++        this.awarded = false;
++        this.botColor = randomBotColor([profile.tint(0)]);
+         this.bot = new Bot(
+             this,
+             this.world,
+@@ -128,6 +137,7 @@ export class Game extends Scene {
+                 killY,
+                 personality: "balanced",
+                 color: this.botColor,
++                road: ROADS[PMath.Between(0, ROADS.length - 1)],
+             },
+         );
+         // Respawn at a random spawn point that is not right next to the other one.
+@@ -193,7 +203,16 @@ export class Game extends Scene {
+         // judders whenever a frame takes longer or shorter than usual.
+         const dt = Math.min(this.game.loop.rawDelta, 50) / 1000;
+         this.hud.update(dt);
+-        if (this.hud.over) return; // match is over: freeze the game
++        if (this.hud.over) {
++            // Pay out once, then freeze the game on the end screen.
++            if (!this.awarded) {
++                this.awarded = true;
++                const { player, bot } = this.hud.scores;
++                const reward = profile.award({ won: player > bot, kills: player, vsBot: true });
++                this.hud.showReward(reward.lines, reward.coins);
++            }
++            return;
++        }
+         const input = this.input_ctrl.read();
+         this.player.update(dt, input);
+         this.bot.update(dt, this.player);
+diff --git a/src/game/scenes/Menu.ts b/src/game/scenes/Menu.ts
+index 9a834e8..ba37b3c 100644
+--- a/src/game/scenes/Menu.ts
++++ b/src/game/scenes/Menu.ts
+@@ -1,3 +1,4 @@
++import { profile } from "../profile";
+ import { GameObjects, Math as PMath, Scene, Tilemaps } from "phaser";
+ import { EventBus } from "../EventBus";
+ import { init, World } from "@dimforge/rapier2d-compat";
+@@ -102,7 +103,7 @@ export class Menu extends Scene {
+         map.createLayer("Tile Layer 3", tileset)?.setPosition(0, MAP_Y);
+ 
+         const point = map.getObjectLayer("pos")?.objects[0];
+-        make(point!.x!, point!.y! + MAP_Y, 0xffffff);
++        make(point!.x!, point!.y! + MAP_Y, profile.tint(0));
+         const startMusic = () => {
+             if (!this.sound.isPlaying("menu-music")) {
+                 this.sound.play("menu-music", { loop: true });
+@@ -117,17 +118,21 @@ export class Menu extends Scene {
+ 
+         EventBus.on("change-color", (color: string) => {
+             const number = color.replace("#", "0x");
+-            this.p.sprite.setTint(Number(number));
+             this.color = Number(number);
++            profile.setCustomColor(this.color);
+         });
+         EventBus.on("color-choosen", () => {
++            profile.equip("skin", "classic");
+             this.release();
+         });
+         EventBus.on("play-single", () => {
+-            this.scene.start("Game", { color: this.color });
++            this.scene.start("Game", { color: profile.tint(0) });
+         });
+         EventBus.on("play-online", () => {
+-            this.scene.start("Multiplayer", { color: this.color });
++            this.scene.start("Multiplayer", { color: profile.tint(0) });
++        });
++        EventBus.on("play-friends", () => {
++            this.scene.start("Multiplayer", { color: profile.tint(0), friends: true });
+         });
+         this.editing = false;
+         this.scale.on("resize", this.layout, this);
+@@ -141,6 +146,7 @@ export class Menu extends Scene {
+             EventBus.removeAllListeners("color-choosen");
+             EventBus.removeAllListeners("play-single");
+             EventBus.removeAllListeners("play-online");
++            EventBus.removeAllListeners("play-friends");
+         });
+         EventBus.emit("current-scene-ready", this);
+     }
+@@ -154,6 +160,8 @@ export class Menu extends Scene {
+                 cam.width / cam.zoom + 4,
+                 cam.height / cam.zoom + 4,
+             );
++        // The character wears the equipped skin (animated ones keep changing).
++        this.p?.sprite.setTint(profile.tint(this.time.now / 1000));
+         this.clouds.update(dt);
+         // this.weather.update(dt);
+         this.haze.update(dt);
+diff --git a/src/game/scenes/Multiplayer.ts b/src/game/scenes/Multiplayer.ts
+index aab81d4..9df1e1d 100644
+--- a/src/game/scenes/Multiplayer.ts
++++ b/src/game/scenes/Multiplayer.ts
+@@ -1,4 +1,5 @@
+-import { OpponentPointer, SlotsHud } from "../game-objects/HudExtras";
++import { findRoad, findSkin, profile, roadColors, skinTint } from "../profile";
++import { OpponentPointer, SlotsHud, pinToScreen } from "../game-objects/HudExtras";
+ import { Client, type Room } from "@colyseus/sdk";
+ import { World } from "@dimforge/rapier2d-compat";
+ import { GameObjects, Math as PMath, Scene } from "phaser";
+@@ -29,6 +30,15 @@ export class Multiplayer extends Scene {
+     private roads: GameObjects.Graphics;
+     private hud?: MatchHud;
+     private search: GameObjects.Text;
++    /** "Play with friends": a private room, joined with a link. */
++    private friends = false;
++    private joinId?: string;
++    private link = "";
++    private lobby: GameObjects.Container;
++    private linkText: GameObjects.Text;
++    private copyBtn: GameObjects.Text;
++    private shareBtn: GameObjects.Text;
++    private paidMatch = -1;
+     private slots?: SlotsHud;
+     private pointer: OpponentPointer;
+     private slotQueued: number | undefined;
+@@ -51,8 +61,10 @@ export class Multiplayer extends Scene {
+         super("Multiplayer");
+     }
+ 
+-    init(data: { color?: number }) {
++    init(data: { color?: number; friends?: boolean; joinId?: string }) {
+         this.color = data.color ?? 0xffffff;
++        this.friends = data.friends === true;
++        this.joinId = data.joinId;
+     }
+ 
+     preload() {
+@@ -108,6 +120,41 @@ export class Multiplayer extends Scene {
+             .setScrollFactor(0)
+             .setDepth(3000)
+             .setVisible(false);
++        const button = (label: string, color: string) =>
++            this.add
++                .text(0, 0, label, {
++                    fontFamily: "monospace",
++                    fontSize: "22px",
++                    color: "#ffffff",
++                    backgroundColor: color,
++                    padding: { x: 18, y: 10 },
++                })
++                .setOrigin(0.5)
++                .setInteractive({ useHandCursor: true });
++        this.linkText = this.add
++            .text(0, 0, "", { fontFamily: "monospace", fontSize: "16px", color: "#ffd23c", backgroundColor: "#000000bb", padding: { x: 12, y: 8 } })
++            .setOrigin(0.5);
++        this.copyBtn = button("COPY LINK", "#2e9e5b");
++        this.shareBtn = button("SHARE", "#3a6fd8");
++        this.copyBtn.on("pointerdown", () => {
++            this.copyLink();
++            this.copyBtn.setText("COPIED!");
++            this.time.delayedCall(1500, () => this.copyBtn.setText("COPY LINK"));
++        });
++        this.shareBtn.on("pointerdown", () => {
++            if (navigator.share) {
++                navigator.share({ title: "Rocket Samurais", text: "Play a 1v1 with me!", url: this.link }).catch(() => {});
++            } else {
++                this.copyLink();
++                this.shareBtn.setText("COPIED!");
++                this.time.delayedCall(1500, () => this.shareBtn.setText("SHARE"));
++            }
++        });
++        this.lobby = this.add
++            .container(0, 0, [this.search, this.linkText, this.copyBtn, this.shareBtn])
++            .setScrollFactor(0)
++            .setDepth(3000)
++            .setVisible(false);
+         this.input.keyboard?.on("keydown-ESC", () => this.scene.start("Menu"));
+ 
+         const music = () => {
+@@ -132,7 +179,15 @@ export class Multiplayer extends Scene {
+ 
+     private async connect(closed: () => boolean) {
+         try {
+-            const room = await new Client(URL).joinOrCreate<any>("rocket", { color: this.color });
++            const client = new Client(URL);
++            const look = profile.get();
++            const options = { color: this.color, skin: look.skin, road: look.road };
++            const room = this.joinId
++                ? await client.joinById<any>(this.joinId, options)
++                : this.friends
++                  ? await client.create<any>("rocket", { ...options, friends: true })
++                  : await client.joinOrCreate<any>("rocket", options);
++            this.link = `${location.origin}${location.pathname}?room=${room.roomId}`;
+             if (closed()) return void room.leave();
+             const net = new Prediction(this.cache.tilemap.get("fez").data, room.sessionId);
+             this.room = room;
+@@ -157,7 +212,12 @@ export class Multiplayer extends Scene {
+             this.status.setVisible(false);
+         } catch (error) {
+             console.error(error);
+-            if (!closed()) this.status.setText(`Can't reach ${URL}. Press ESC.`);
++            if (closed()) return;
++            this.status.setText(
++                this.joinId
++                    ? "That game is full or no longer exists.\nPress ESC."
++                    : `Can't reach ${URL}. Press ESC.`,
++            );
+         }
+     }
+ 
+@@ -268,6 +328,8 @@ export class Multiplayer extends Scene {
+                 state.x = PMath.Linear(view.body.x, s.x, smooth);
+                 state.y = PMath.Linear(view.body.y, s.y, smooth);
+             }
++            const skin = s.skin ? findSkin(s.skin) : undefined;
++            view.setTint(skin && skin.id !== "classic" ? skinTint(skin, this.time.now / 1000) : s.color);
+             view.update(state, label);
+         }
+         for (const [id, view] of this.views) {
+@@ -334,35 +396,79 @@ export class Multiplayer extends Scene {
+         this.hud.timeLeft = state.timeLeft;
+         this.hud.update(dt);
+ 
++        // Pay out once per finished match.
++        if (this.hud.over && state.phase === "over" && this.paidMatch !== state.match) {
++            this.paidMatch = state.match;
++            const reward = profile.award({ won: mine > theirs, kills: mine, vsBot: !opponentHuman });
++            this.hud.showReward(reward.lines, reward.coins);
++        }
++
+         if (opponentHuman) {
+             const count = Number(iAmReady) + Number(opponentReady);
+             this.hud.setAgainLabel(iAmReady ? `WAITING ${count}/2` : `PLAY AGAIN ${count}/2`);
+         }
+     }
+ 
+-    /** "Looking for an opponent" screen, with the countdown to a bot. */
++    private copyLink() {
++        const text = this.link;
++        if (navigator.clipboard?.writeText) {
++            navigator.clipboard.writeText(text).catch(() => {});
++            return;
++        }
++        // Older browsers: copy through a hidden text box.
++        const box = document.createElement("textarea");
++        box.value = text;
++        document.body.appendChild(box);
++        box.select();
++        document.execCommand("copy");
++        box.remove();
++    }
++
++    /** "Looking for an opponent" screen, with the countdown, or the invite link for a friends room. */
+     private showSearch(phase: string) {
+         const searching = phase === "searching";
++        this.lobby.setVisible(searching);
+         this.search.setVisible(searching);
++        this.slots?.setVisible(!searching);
+         if (!searching) return;
+         const cam = this.cameras.main;
++        pinToScreen(this.lobby, cam);
++        const friends = this.room!.state.friends === true;
+         const left = Math.ceil(this.room!.state.searchLeft);
++        const cx = cam.width / 2;
++        const cy = cam.height / 2;
++
+         this.search
+-            .setPosition(cam.width / 2, cam.height / 2)
++            .setPosition(cx, friends ? cy - 90 : cy)
+             .setText(
+-                `LOOKING FOR AN OPPONENT...\n\n${left > 0 ? left : "STARTING..."}\n\nESC TO CANCEL`,
++                friends
++                    ? "SEND THIS LINK TO A FRIEND\nTHE GAME STARTS WHEN THEY JOIN\n\nESC TO CANCEL"
++                    : `LOOKING FOR AN OPPONENT...\n\n${left > 0 ? left : "STARTING..."}\n\nESC TO CANCEL`,
+             );
++        for (const o of [this.linkText, this.copyBtn, this.shareBtn]) o.setVisible(friends);
++        if (friends) {
++            this.linkText.setText(this.link.replace(/^https?:\/\//, "")).setPosition(cx, cy + 30);
++            this.copyBtn.setPosition(cx - 100, cy + 90);
++            this.shareBtn.setPosition(cx + 100, cy + 90);
++        }
+     }
+ 
+     private drawRoads() {
+         const g = this.roads.clear();
+         const net = this.net!;
++        const t = this.time.now / 1000;
++        const players = this.room!.state.players;
++        const myRoad = players.get(this.room!.sessionId)?.roadStyle;
+         for (const [id, builder] of net.builders) {
+             const mine = id === this.room!.sessionId;
++            const theirs = findRoad(players.get(id)?.roadStyle);
++            // Everyone shows their own road style; if two players picked the same one, the opponent's turns red so you can tell them apart.
++            const normal =
++                theirs && (mine || theirs.id !== myRoad)
++                    ? roadColors(theirs, t)
++                    : { color: mine ? 0x9fe8ff : 0xffb3b3, glow: mine ? 0x4cc9f0 : 0xff4c4c };
+             for (const road of builder.snapshot()) {
+-                const style = road.kind === "normal"
+-                    ? { color: mine ? 0x9fe8ff : 0xffb3b3, glow: mine ? 0x4cc9f0 : 0xff4c4c }
+-                    : ROAD_STYLES[road.kind];
++                const style = road.kind === "normal" ? normal : ROAD_STYLES[road.kind];
+                 const points = [];
+                 for (let i = 0; i < road.points.length; i += 2) {
+                     points.push({ x: road.points[i], y: road.points[i + 1] });

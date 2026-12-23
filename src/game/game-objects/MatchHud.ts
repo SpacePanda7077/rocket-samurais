@@ -44,6 +44,9 @@ export class MatchHud {
     private subText: GameObjects.Text;
     private btnGfx: GameObjects.Graphics;
     private againText: GameObjects.Text;
+    private rewardText: GameObjects.Text;
+    /** Lines of text in the reward block (0 = none); the end screen makes room for it. */
+    private rewardLines = 0;
     private menuText: GameObjects.Text;
     private fontSize = 0;
 
@@ -79,6 +82,7 @@ export class MatchHud {
         this.subText = mk().setOrigin(0.5).setVisible(false);
         this.btnGfx = scene.add.graphics().setVisible(false);
         this.againText = mk().setOrigin(0.5).setVisible(false);
+        this.rewardText = mk().setOrigin(0.5, 0).setVisible(false).setAlign("center").setColor("#ffd23c");
         this.menuText = mk().setOrigin(0.5).setVisible(false);
 
         this.root = scene.add
@@ -90,6 +94,7 @@ export class MatchHud {
                 this.subText,
                 this.btnGfx,
                 this.againText,
+                this.rewardText,
                 this.menuText,
             ])
             .setScrollFactor(0)
@@ -152,7 +157,23 @@ export class MatchHud {
         }
     }
 
+    /** Coins earned, shown under the score on the end screen. */
+    showReward(lines: string[], total: number) {
+        this.rewardLines = lines.length + 2;
+        this.rewardText.setText([...lines, `\nTOTAL  +${total} COINS`].join("\n")).setVisible(true);
+    }
+
+    /** Change the text of the end-screen "play again" button. */
+    setAgainLabel(text: string) {
+        if (this.over) this.againText.setText(text);
+    }
+
     /** Where the two end-screen buttons sit, in screen pixels. */
+    /** Top of the end-screen block (title); moves up to make room for the coin lines. */
+    private blockTop(H: number, fs: number) {
+        return H * 0.38 - this.rewardLines * fs * 0.35;
+    }
+
     private buttons() {
         const cam = this.scene.cameras.main;
         const W = cam.width;
@@ -162,7 +183,7 @@ export class MatchHud {
         const h = fs * 2;
         const gap = fs * 0.8;
         const side = w * 2 + gap < W * 0.92;
-        const y = H * 0.38 + fs * 3.6;
+        const y = this.blockTop(H, fs) + fs * 3.6 + this.rewardLines * fs * 0.8;
         const again = side
             ? { x: W / 2 - gap / 2 - w, y, w, h }
             : { x: W / 2 - w / 2, y, w, h };
@@ -211,6 +232,7 @@ export class MatchHud {
             this.subText.setFontSize(fs);
             this.againText.setFontSize(Math.round(fs * 0.8));
             this.menuText.setFontSize(Math.round(fs * 0.8));
+            this.rewardText.setFontSize(Math.round(fs * 0.6));
         }
 
         const secs = Math.ceil(this.timeLeft);
@@ -227,8 +249,10 @@ export class MatchHud {
             .setPosition(W / 2, 8 + fs * 1.3);
 
         this.shade.setSize(W, H);
-        this.titleText.setPosition(W / 2, H * 0.38);
-        this.subText.setPosition(W / 2, H * 0.38 + fs * 2);
+        const top = this.blockTop(H, fs);
+        this.titleText.setPosition(W / 2, top);
+        this.subText.setPosition(W / 2, top + fs * 2);
+        this.rewardText.setPosition(W / 2, top + fs * 3.2);
 
         if (this.over) {
             const { again, menu } = this.buttons();

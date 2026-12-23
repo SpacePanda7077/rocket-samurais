@@ -1,3 +1,6 @@
+import { profile, ROADS } from "../profile";
+import { OpponentPointer, SlotsHud } from "../game-objects/HudExtras";
+import { randomBotColor } from "../../../server/src/sim/colors";
 import { Scene, Math as PMath } from "phaser";
 import { EventBus } from "../EventBus";
 import { World } from "@dimforge/rapier2d-compat";
@@ -29,6 +32,10 @@ export class Game extends Scene {
     sky: Phaser.GameObjects.Sky;
     crosshair: Phaser.GameObjects.Image;
     color: number;
+    private botColor = 0x3355ff;
+    private awarded = false;
+    private slots?: SlotsHud;
+    private pointer: OpponentPointer;
     clouds: Clouds;
     haze: WarHaze;
     constructor() {
@@ -101,18 +108,37 @@ export class Game extends Scene {
             new GlideRoadBuilder(this, this.world),
             startA.x,
             startA.y,
-            { rockets: this.rockets, killY, color: this.color },
+            {
+                rockets: this.rockets,
+                killY,
+                color: profile.tint(0),
+                skin: profile.skinDef,
+                road: profile.roadDef,
+            },
         );
         this.input_ctrl = MobileControls.isTouchDevice()
             ? new MobileControls(this, this.player)
             : new PlayerInput(this);
+        const touch = MobileControls.isTouchDevice();
+        // Keyboard players get the same power-up slots the touch controls have.
+        this.slots = touch ? undefined : new SlotsHud(this, this.player);
+        // Small screens can't zoom out far enough, so point at a far-away bot.
+        this.pointer = new OpponentPointer(this, 1300, touch ? 150 : 44, touch ? 130 : 44);
+        this.awarded = false;
+        this.botColor = randomBotColor([profile.tint(0)]);
         this.bot = new Bot(
             this,
             this.world,
             new GlideRoadBuilder(this, this.world),
             startB.x,
             startB.y,
-            { rockets: this.rockets, killY, personality: "balanced" },
+            {
+                rockets: this.rockets,
+                killY,
+                personality: "balanced",
+                color: this.botColor,
+                road: ROADS[PMath.Between(0, ROADS.length - 1)],
+            },
         );
         // Respawn at a random spawn point that is not right next to the other one.
         const pickSpawn = (other: () => { x: number; y: number }) => () => {
@@ -171,10 +197,22 @@ export class Game extends Scene {
         });
         EventBus.emit("current-scene-ready", this);
     }
-    update(time: number, delta: number) {
-        const dt = delta / 1000;
+    update(time: number, _delta: number) {
+        // Real time since the last frame. Phaser's `delta` is smoothed, so it
+        // doesn't match when frames are really shown, and the whole screen
+        // judders whenever a frame takes longer or shorter than usual.
+        const dt = Math.min(this.game.loop.rawDelta, 50) / 1000;
         this.hud.update(dt);
-        if (this.hud.over) return; // match is over: freeze the game
+        if (this.hud.over) {
+            // Pay out once, then freeze the game on the end screen.
+            if (!this.awarded) {
+                this.awarded = true;
+                const { player, bot } = this.hud.scores;
+                const reward = profile.award({ won: player > bot, kills: player, vsBot: true });
+                this.hud.showReward(reward.lines, reward.coins);
+            }
+            return;
+        }
         const input = this.input_ctrl.read();
         this.player.update(dt, input);
         this.bot.update(dt, this.player);
@@ -184,6 +222,14 @@ export class Game extends Scene {
         this.player.sync();
         this.bot.sync();
         this.gameCamera.update(dt);
+        this.slots?.update();
+        this.pointer.update(
+            this.cameras.main,
+            this.bot.player.isDead
+                ? null
+                : { ...this.bot.player.physics.position, color: this.botColor },
+            this.player.physics.position,
+        );
         const cam = this.cameras.main;
         this.sky
             .setPosition(cam.width / 2, cam.height / 2)

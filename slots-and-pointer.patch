@@ -1,0 +1,365 @@
+diff --git a/server/src/rooms/GameRoom.ts b/server/src/rooms/GameRoom.ts
+index 5bc5986..9af8e0c 100644
+--- a/server/src/rooms/GameRoom.ts
++++ b/server/src/rooms/GameRoom.ts
+@@ -61,6 +61,8 @@ export class GameRoom extends Room {
+                     jump: m?.jump === true,
+                     isGliding: m?.glide === true,
+                     isShooting: m?.shoot === true,
++                    useItemSlot:
++                        typeof m?.slot === "number" ? Math.max(0, Math.min(2, Math.floor(m.slot))) : undefined,
+                     aiming: m?.aiming !== false,
+                     aim: { x: 0, y: 0 },
+                     mouse: { x: num(m?.aimX), y: num(m?.aimY) },
+diff --git a/server/src/sim/Player.ts b/server/src/sim/Player.ts
+index 3a6be5c..40f37ce 100644
+--- a/server/src/sim/Player.ts
++++ b/server/src/sim/Player.ts
+@@ -533,6 +533,10 @@ export class Player {
+ 
+     update(dt: number, move_input: FullInput) {
+         this.clock += dt;
++        // A pressed power-up slot (the client predicts nothing here: the server decides).
++        if (!this.predicting && move_input.useItemSlot !== undefined) {
++            this.useItem(move_input.useItemSlot);
++        }
+         // Frozen solid: every control is ignored until the ice breaks.
+         if (this.isFrozen) {
+             move_input = {
+diff --git a/src/game/game-objects/HudExtras.ts b/src/game/game-objects/HudExtras.ts
+new file mode 100644
+index 0000000..d6e7cb9
+--- /dev/null
++++ b/src/game/game-objects/HudExtras.ts
+@@ -0,0 +1,172 @@
++import { GameObjects, type Cameras, type Scene } from "phaser";
++
++/** The game camera zooms; undo that so a HUD stays put and the same size (same trick as MobileControls). */
++function pinToScreen(root: GameObjects.Container, cam: Cameras.Scene2D.Camera) {
++    const z = cam.zoom || 1;
++    root.setScale(1 / z).setPosition((cam.width / 2) * (1 - 1 / z), (cam.height / 2) * (1 - 1 / z));
++}
++
++const STROKE = { stroke: "#000000", strokeThickness: 3 };
++
++interface SlotItem {
++    label: string;
++    color: number;
++    rocket?: string;
++    road?: string;
++    shield?: number;
++}
++
++/** What the slot bar needs to know about the player. */
++export interface SlotSource {
++    items: readonly SlotItem[];
++    maxItems: number;
++    ammo: number;
++    roadKind: string;
++    shieldHp: number;
++}
++
++/**
++ * The power-up slots, drawn the same way the touch controls draw them, for
++ * keyboard players. Press 1 / 2 / 3 (or X / C / V) to use a slot.
++ */
++export class SlotsHud {
++    private root: GameObjects.Container;
++    private gfx: GameObjects.Graphics;
++    private labels: GameObjects.Text[] = [];
++    private keys: GameObjects.Text[] = [];
++
++    constructor(private scene: Scene, private player: SlotSource, depth = 1200) {
++        this.gfx = scene.add.graphics();
++        for (let i = 0; i < player.maxItems; i++) {
++            this.labels.push(
++                scene.add
++                    .text(0, 0, "", { fontFamily: "monospace", color: "#ffffff", align: "center", ...STROKE })
++                    .setOrigin(0.5),
++            );
++            this.keys.push(
++                scene.add
++                    .text(0, 0, String(i + 1), { fontFamily: "monospace", color: "#ffffff", ...STROKE })
++                    .setOrigin(0, 0)
++                    .setAlpha(0.7),
++            );
++        }
++        this.root = scene.add
++            .container(0, 0, [this.gfx, ...this.labels, ...this.keys])
++            .setScrollFactor(0)
++            .setDepth(depth);
++        scene.events.once("shutdown", () => this.destroy());
++    }
++
++    update() {
++        const cam = this.scene.cameras.main;
++        pinToScreen(this.root, cam);
++        const { width: W, height: H } = cam;
++        const p = this.player;
++        const size = Math.max(44, Math.min(72, Math.min(W, H) * 0.11));
++        const gap = size * 0.15;
++        const total = p.maxItems * size + (p.maxItems - 1) * gap;
++        const y = H - 24 - size / 2;
++        const g = this.gfx.clear();
++
++        for (let i = 0; i < p.maxItems; i++) {
++            const x = W / 2 - total / 2 + size / 2 + i * (size + gap);
++            const def = p.items[i];
++            // Can't use a power-up that is already running.
++            const blocked =
++                !!def &&
++                ((!!def.rocket && p.ammo > 0) ||
++                    (!!def.road && p.roadKind !== "normal") ||
++                    (!!def.shield && p.shieldHp > 0));
++
++            g.fillStyle(def ? def.color : 0xffffff, def ? (blocked ? 0.25 : 0.7) : 0.08);
++            g.fillRoundedRect(x - size / 2, y - size / 2, size, size, 10);
++            g.lineStyle(2, 0xffffff, def ? 0.8 : 0.25);
++            g.strokeRoundedRect(x - size / 2, y - size / 2, size, size, 10);
++
++            this.labels[i]
++                .setPosition(x, y)
++                .setText(def ? def.label : "")
++                .setAlpha(blocked ? 0.5 : 1)
++                .setFontSize(Math.max(9, Math.round(size * 0.16)))
++                .setWordWrapWidth(size - 6);
++            this.keys[i]
++                .setPosition(x - size / 2 + 5, y - size / 2 + 3)
++                .setFontSize(Math.round(size * 0.2));
++        }
++    }
++
++    destroy() {
++        this.root.destroy();
++    }
++}
++
++/**
++ * An arrow on the edge of the screen pointing at an opponent who is out of
++ * view, with the distance. Small screens can't zoom out far enough to keep
++ * both players visible, so this tells you which way to go.
++ */
++export class OpponentPointer {
++    private root: GameObjects.Container;
++    private gfx: GameObjects.Graphics;
++    private text: GameObjects.Text;
++
++    /** Keep clear of the touch buttons: how far in from the right and bottom edges the arrow stays. */
++    constructor(scene: Scene, depth = 1300, private bottomInset = 44, private rightInset = 44) {
++        this.gfx = scene.add.graphics();
++        this.text = scene.add
++            .text(0, 0, "", { fontFamily: "monospace", fontSize: "14px", color: "#ffffff", ...STROKE })
++            .setOrigin(0.5);
++        this.root = scene.add.container(0, 0, [this.gfx, this.text]).setScrollFactor(0).setDepth(depth);
++        scene.events.once("shutdown", () => this.destroy());
++    }
++
++    /** `target` is a world position, or null when there is nobody to point at. */
++    update(
++        cam: Cameras.Scene2D.Camera,
++        target: { x: number; y: number; color: number } | null,
++        /** Where to measure the distance from (your character). Defaults to the middle of the view. */
++        from?: { x: number; y: number },
++    ) {
++        pinToScreen(this.root, cam);
++        const g = this.gfx.clear();
++        const { width: w, height: h, zoom } = cam;
++        // Where the opponent is on the screen (it may be far outside it).
++        const sx = (target ? target.x - cam.scrollX - w / 2 : 0) * zoom + w / 2;
++        const sy = (target ? target.y - cam.scrollY - h / 2 : 0) * zoom + h / 2;
++        if (!target || (sx > 16 && sx < w - 16 && sy > 16 && sy < h - 16)) {
++            this.text.setVisible(false);
++            return;
++        }
++
++        const inset = 44;
++        const dx = sx - w / 2;
++        const dy = sy - h / 2;
++        const room = (limit: number, d: number) => (d === 0 ? Infinity : limit / Math.abs(d));
++        const k = Math.min(
++            room(dx > 0 ? w / 2 - this.rightInset : w / 2 - inset, dx),
++            room(dy > 0 ? h / 2 - this.bottomInset : h / 2 - inset, dy),
++        );
++        const px = w / 2 + dx * k;
++        const py = h / 2 + dy * k;
++        const angle = Math.atan2(dy, dx);
++
++        // An arrowhead pointing at them.
++        const s = 16;
++        const pt = (a: number, r: number) => ({ x: px + Math.cos(angle + a) * r, y: py + Math.sin(angle + a) * r });
++        const tip = pt(0, s), l = pt(2.5, s), r = pt(-2.5, s);
++        g.fillStyle(target.color, 0.95).fillTriangle(tip.x, tip.y, l.x, l.y, r.x, r.y);
++        g.lineStyle(3, 0xffffff, 0.9).strokeTriangle(tip.x, tip.y, l.x, l.y, r.x, r.y);
++
++        // Distance in "metres" (1 m is about 33 px).
++        const away = from && target ? Math.hypot(target.x - from.x, target.y - from.y) : Math.hypot(dx, dy) / zoom;
++        const metres = Math.round(away / 33);
++        this.text
++            .setVisible(true)
++            .setText(`${metres}m`)
++            .setPosition(px - Math.cos(angle) * 34, py - Math.sin(angle) * 34);
++    }
++
++    destroy() {
++        this.root.destroy();
++    }
++}
+diff --git a/src/game/game-objects/player/Player.ts b/src/game/game-objects/player/Player.ts
+index cdd0dda..31742c3 100644
+--- a/src/game/game-objects/player/Player.ts
++++ b/src/game/game-objects/player/Player.ts
+@@ -708,6 +708,9 @@ export class Player {
+     // --------------------------------------------------------------- update
+ 
+     update(dt: number, move_input: FullInput) {
++        // A pressed power-up slot (keys 1-3 or a tap on a touch slot).
++        if (move_input.useItemSlot !== undefined) this.useItem(move_input.useItemSlot);
++
+         // Frozen solid: every control is ignored until the ice breaks.
+         if (this.isFrozen) {
+             move_input = {
+diff --git a/src/game/scenes/Game.ts b/src/game/scenes/Game.ts
+index 225e247..21acd46 100644
+--- a/src/game/scenes/Game.ts
++++ b/src/game/scenes/Game.ts
+@@ -1,3 +1,4 @@
++import { OpponentPointer, SlotsHud } from "../game-objects/HudExtras";
+ import { randomBotColor } from "../../../server/src/sim/colors";
+ import { Scene, Math as PMath } from "phaser";
+ import { EventBus } from "../EventBus";
+@@ -30,6 +31,9 @@ export class Game extends Scene {
+     sky: Phaser.GameObjects.Sky;
+     crosshair: Phaser.GameObjects.Image;
+     color: number;
++    private botColor = 0x3355ff;
++    private slots?: SlotsHud;
++    private pointer: OpponentPointer;
+     clouds: Clouds;
+     haze: WarHaze;
+     constructor() {
+@@ -107,6 +111,12 @@ export class Game extends Scene {
+         this.input_ctrl = MobileControls.isTouchDevice()
+             ? new MobileControls(this, this.player)
+             : new PlayerInput(this);
++        const touch = MobileControls.isTouchDevice();
++        // Keyboard players get the same power-up slots the touch controls have.
++        this.slots = touch ? undefined : new SlotsHud(this, this.player);
++        // Small screens can't zoom out far enough, so point at a far-away bot.
++        this.pointer = new OpponentPointer(this, 1300, touch ? 150 : 44, touch ? 130 : 44);
++        this.botColor = randomBotColor([this.color]);
+         this.bot = new Bot(
+             this,
+             this.world,
+@@ -117,7 +127,7 @@ export class Game extends Scene {
+                 rockets: this.rockets,
+                 killY,
+                 personality: "balanced",
+-                color: randomBotColor([this.color]),
++                color: this.botColor,
+             },
+         );
+         // Respawn at a random spawn point that is not right next to the other one.
+@@ -193,6 +203,14 @@ export class Game extends Scene {
+         this.player.sync();
+         this.bot.sync();
+         this.gameCamera.update(dt);
++        this.slots?.update();
++        this.pointer.update(
++            this.cameras.main,
++            this.bot.player.isDead
++                ? null
++                : { ...this.bot.player.physics.position, color: this.botColor },
++            this.player.physics.position,
++        );
+         const cam = this.cameras.main;
+         this.sky
+             .setPosition(cam.width / 2, cam.height / 2)
+diff --git a/src/game/scenes/Multiplayer.ts b/src/game/scenes/Multiplayer.ts
+index ac002bf..aab81d4 100644
+--- a/src/game/scenes/Multiplayer.ts
++++ b/src/game/scenes/Multiplayer.ts
+@@ -1,3 +1,4 @@
++import { OpponentPointer, SlotsHud } from "../game-objects/HudExtras";
+ import { Client, type Room } from "@colyseus/sdk";
+ import { World } from "@dimforge/rapier2d-compat";
+ import { GameObjects, Math as PMath, Scene } from "phaser";
+@@ -28,6 +29,9 @@ export class Multiplayer extends Scene {
+     private roads: GameObjects.Graphics;
+     private hud?: MatchHud;
+     private search: GameObjects.Text;
++    private slots?: SlotsHud;
++    private pointer: OpponentPointer;
++    private slotQueued: number | undefined;
+     private fx: RocketManager;
+     private gameCamera: GameCamera;
+     private sky: Phaser.GameObjects.Sky;
+@@ -58,6 +62,7 @@ export class Multiplayer extends Scene {
+ 
+     create() {
+         this.net = this.room = undefined;
++        this.slots = undefined;
+         this.views.clear();
+         this.rockets.clear();
+         this.boxes = [];
+@@ -84,6 +89,12 @@ export class Multiplayer extends Scene {
+             .text(20, 20, "Connecting...", { fontFamily: "monospace", fontSize: "18px", backgroundColor: "#000000aa" })
+             .setScrollFactor(0)
+             .setDepth(3000);
++        this.pointer = new OpponentPointer(
++            this,
++            1300,
++            MobileControls.isTouchDevice() ? 150 : 44,
++            MobileControls.isTouchDevice() ? 130 : 44,
++        );
+         this.search = this.add
+             .text(0, 0, "", {
+                 fontFamily: "monospace",
+@@ -135,6 +146,7 @@ export class Multiplayer extends Scene {
+                 ? new MobileControls(this, net.player as any)
+                 : new PlayerInput(this);
+             room.onMessage("opponentLeft", () => {});
++            if (!MobileControls.isTouchDevice()) this.slots = new SlotsHud(this, net.player);
+             this.gameCamera.follow(() =>
+                 room.state.phase === "playing" && !net.player.isDead ? net.renderPos(this.alpha) : null,
+             );
+@@ -168,6 +180,7 @@ export class Multiplayer extends Scene {
+         const input = this.controls.read();
+         this.jumpQueued ||= input.jump;
+         this.shootQueued ||= input.isShooting;
++        this.slotQueued ??= input.useItemSlot;
+ 
+         // Fixed 60 Hz: one input sent and one predicted step per tick.
+         this.acc = Math.min(this.acc + dt, 0.1);
+@@ -175,6 +188,8 @@ export class Multiplayer extends Scene {
+             this.acc -= DT;
+             const tick = { ...input, jump: this.jumpQueued, isShooting: this.shootQueued };
+             this.jumpQueued = this.shootQueued = false;
++            const slot = this.slotQueued;
++            this.slotQueued = undefined;
+             const seq = net.step(tick);
+             const steer = tick.steer ?? tick.mouse;
+             room.send("input", {
+@@ -183,6 +198,7 @@ export class Multiplayer extends Scene {
+                 jump: tick.jump,
+                 glide: tick.isGliding,
+                 shoot: tick.isShooting,
++                slot,
+                 aiming: tick.aiming ?? true,
+                 aimX: tick.mouse.x,
+                 aimY: tick.mouse.y,
+@@ -201,6 +217,15 @@ export class Multiplayer extends Scene {
+         else if (!rail) this.sound.stopByKey("rail");
+ 
+         this.gameCamera.update(dt);
++        this.slots?.update();
++        let far = null;
++        for (const [id, s] of room.state.players) {
++            const view = this.views.get(id);
++            if (id !== room.sessionId && view && phase === "playing" && !s.dead) {
++                far = { x: view.body.x, y: view.body.y, color: s.color };
++            }
++        }
++        this.pointer.update(this.cameras.main, far, net.player.physics.position);
+         const cam = this.cameras.main;
+         this.sky.setPosition(cam.width / 2, cam.height / 2).setDisplaySize(cam.width / cam.zoom + 4, cam.height / cam.zoom + 4);
+         this.crosshair.setPosition(input.mouse.x, input.mouse.y);

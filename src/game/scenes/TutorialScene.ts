@@ -282,7 +282,7 @@ export class TutorialScene extends Scene {
             .setOrigin(0);
     }
 
-    update(_time: number, delta: number) {
+    update(_time: number, _delta: number) {
         const world = this.world;
         if (!world) return;
         // Keep the lesson text centred and wrapped when the screen resizes / rotates.
@@ -290,7 +290,7 @@ export class TutorialScene extends Scene {
         if (this.label.x !== w / 2) {
             this.label.setX(w / 2).setWordWrapWidth(w - 60);
         }
-        const dt = Math.min(delta / 1000, 1 / 30);
+        const dt = Math.min(this.game.loop.rawDelta, 1000 / 30) / 1000;
 
         const lesson = this.lessons[this.step];
         if (lesson) {

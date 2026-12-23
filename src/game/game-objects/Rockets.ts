@@ -457,7 +457,7 @@ export class RocketManager {
     // ------------------------------------------------------------------ fx
 
     /** Little smoke puff behind the rocket. */
-    private puff(r: Rocket) {
+    puff(r: { pos: P; dir: P }) {
         const x = r.pos.x - r.dir.x * 12 + PMath.FloatBetween(-3, 3);
         const y = r.pos.y - r.dir.y * 12 + PMath.FloatBetween(-3, 3);
         const puff = this.scene.add.circle(x, y, 4, 0xcccccc, 0.6).setDepth(4);
@@ -471,7 +471,7 @@ export class RocketManager {
     }
 
     /** A few sparks (rocket split, or a shield soaking a hit). */
-    private sparkFx(x: number, y: number, color: number) {
+    sparkFx(x: number, y: number, color: number) {
         for (let i = 0; i < 8; i++) {
             const a = PMath.FloatBetween(0, Math.PI * 2);
             const d = PMath.FloatBetween(20, 50);
@@ -490,7 +490,7 @@ export class RocketManager {
         }
     }
 
-    private explosionFx(x: number, y: number, radius: number, color: number) {
+    explosionFx(x: number, y: number, radius: number, color: number) {
         // Fireball.
         const flash = this.scene.add
             .circle(x, y, radius, color, 0.85)

@@ -1,0 +1,167 @@
+diff --git a/server/src/client/Prediction.ts b/server/src/client/Prediction.ts
+index 38961f8..eb5ecbe 100644
+--- a/server/src/client/Prediction.ts
++++ b/server/src/client/Prediction.ts
+@@ -22,6 +22,8 @@ export class Prediction {
+     readonly world = new World({ x: 0, y: 9.81 });
+     readonly player: Player;
+     readonly builders = new Map<string, GlideRoadBuilder>();
++    /** Position one tick ago, so the screen can draw between two ticks. */
++    private prev = { x: 0, y: 0 };
+     private pending: { seq: number; input: FullInput }[] = [];
+     private seq = 0;
+     private match = -1;
+@@ -46,6 +48,7 @@ export class Prediction {
+     /** Apply one tick of input at once. Returns its sequence number. */
+     step(input: FullInput) {
+         const seq = ++this.seq;
++        this.prev = { ...this.player.physics.position };
+         this.pending.push({ seq, input });
+         if (this.pending.length > 120) this.pending.shift();
+         this.simulate(input);
+@@ -79,6 +82,7 @@ export class Prediction {
+         const after = this.player.physics.position;
+         this.error.x += before.x - after.x;
+         this.error.y += before.y - after.y;
++        this.prev = { ...after };
+         const off = Math.hypot(before.x - after.x, before.y - after.y);
+         // Respawns and new matches should snap, not slide.
+         if (fresh || Math.hypot(this.error.x, this.error.y) > 200) {
+@@ -87,6 +91,16 @@ export class Prediction {
+         return fresh ? 0 : off;
+     }
+ 
++    /** Where to draw the player: between the last two ticks (alpha 0..1), plus any fading correction. */
++    renderPos(alpha: number) {
++        const p = this.player.physics.position;
++        const a = Math.min(1, Math.max(0, alpha));
++        return {
++            x: this.prev.x + (p.x - this.prev.x) * a + this.error.x,
++            y: this.prev.y + (p.y - this.prev.y) * a + this.error.y,
++        };
++    }
++
+     private simulate(input: FullInput) {
+         this.player.update(DT, input);
+         this.world.step();
+diff --git a/src/game/game-objects/MobileControls.ts b/src/game/game-objects/MobileControls.ts
+index 04b139f..9aea088 100644
+--- a/src/game/game-objects/MobileControls.ts
++++ b/src/game/game-objects/MobileControls.ts
+@@ -311,7 +311,7 @@ export class MobileControls {
+         const cam = this.scene.cameras.main;
+         const L = this.layout();
+         const g = this.gfx;
+-        const dt = this.scene.game.loop.delta / 1000;
++        const dt = Math.min(this.scene.game.loop.rawDelta, 50) / 1000;
+ 
+         // The game camera zooms in and out. Undo that for the controls so
+         // they stay put and the same size on screen.
+diff --git a/src/game/scenes/Game.ts b/src/game/scenes/Game.ts
+index e109975..d55be03 100644
+--- a/src/game/scenes/Game.ts
++++ b/src/game/scenes/Game.ts
+@@ -171,8 +171,11 @@ export class Game extends Scene {
+         });
+         EventBus.emit("current-scene-ready", this);
+     }
+-    update(time: number, delta: number) {
+-        const dt = delta / 1000;
++    update(time: number, _delta: number) {
++        // Real time since the last frame. Phaser's `delta` is smoothed, so it
++        // doesn't match when frames are really shown, and the whole screen
++        // judders whenever a frame takes longer or shorter than usual.
++        const dt = Math.min(this.game.loop.rawDelta, 50) / 1000;
+         this.hud.update(dt);
+         if (this.hud.over) return; // match is over: freeze the game
+         const input = this.input_ctrl.read();
+diff --git a/src/game/scenes/Menu.ts b/src/game/scenes/Menu.ts
+index 61dbffb..9a834e8 100644
+--- a/src/game/scenes/Menu.ts
++++ b/src/game/scenes/Menu.ts
+@@ -144,8 +144,8 @@ export class Menu extends Scene {
+         });
+         EventBus.emit("current-scene-ready", this);
+     }
+-    update(_time: number, delta: number): void {
+-        const dt = delta / 1000;
++    update(_time: number, _delta: number): void {
++        const dt = Math.min(this.game.loop.rawDelta, 50) / 1000;
+         // Keep the sky covering the whole screen at any zoom.
+         const cam = this.cameras.main;
+         this.sky
+diff --git a/src/game/scenes/Multiplayer.ts b/src/game/scenes/Multiplayer.ts
+index 199b5e3..4f260ca 100644
+--- a/src/game/scenes/Multiplayer.ts
++++ b/src/game/scenes/Multiplayer.ts
+@@ -35,6 +35,8 @@ export class Multiplayer extends Scene {
+     private crosshair: GameObjects.Image;
+     private status: GameObjects.Text;
+     private acc = 0;
++    /** How far we are into the next 60 Hz tick, 0..1. */
++    private alpha = 0;
+     private puffTimer = 0;
+     /** Presses that happened between two simulation ticks. */
+     private jumpQueued = false;
+@@ -119,7 +121,7 @@ export class Multiplayer extends Scene {
+                 ? new MobileControls(this, net.player as any)
+                 : new PlayerInput(this);
+             this.hud = this.makeHud();
+-            this.gameCamera.follow(() => (net.player.isDead ? null : net.player.physics.position));
++            this.gameCamera.follow(() => (net.player.isDead ? null : net.renderPos(this.alpha)));
+             this.gameCamera.addTarget(() => {
+                 const other = [...room.state.players?.entries() ?? []].find(([id]) => id !== room.sessionId)?.[1] as any;
+                 return other && !other.dead ? other : null;
+@@ -139,10 +141,10 @@ export class Multiplayer extends Scene {
+         });
+     }
+ 
+-    update(_time: number, delta: number) {
++    update(_time: number, _delta: number) {
+         const { room, net } = this;
+         if (!room || !net || !room.state.players) return;
+-        const dt = Math.min(delta / 1000, 0.1);
++        const dt = Math.min(this.game.loop.rawDelta, 100) / 1000;
+ 
+         const input = this.controls.read();
+         this.jumpQueued ||= input.jump;
+@@ -170,6 +172,7 @@ export class Multiplayer extends Scene {
+             });
+         }
+ 
++        this.alpha = this.acc / DT;
+         this.drawPlayers(dt);
+         this.drawWorld(dt);
+         this.drawRoads();
+@@ -210,8 +213,7 @@ export class Multiplayer extends Scene {
+                 // Our own character shows the prediction, not the server.
+                 const p = net.player;
+                 Object.assign(state, {
+-                    x: p.physics.position.x + net.error.x,
+-                    y: p.physics.position.y + net.error.y,
++                    ...net.renderPos(this.alpha),
+                     tilt: p.physics.tilt,
+                     aimAngle: p.aimAngle,
+                     facing: p.facing,
+diff --git a/src/game/scenes/TutorialScene.ts b/src/game/scenes/TutorialScene.ts
+index 9431453..c980663 100644
+--- a/src/game/scenes/TutorialScene.ts
++++ b/src/game/scenes/TutorialScene.ts
+@@ -282,7 +282,7 @@ export class TutorialScene extends Scene {
+             .setOrigin(0);
+     }
+ 
+-    update(_time: number, delta: number) {
++    update(_time: number, _delta: number) {
+         const world = this.world;
+         if (!world) return;
+         // Keep the lesson text centred and wrapped when the screen resizes / rotates.
+@@ -290,7 +290,7 @@ export class TutorialScene extends Scene {
+         if (this.label.x !== w / 2) {
+             this.label.setX(w / 2).setWordWrapWidth(w - 60);
+         }
+-        const dt = Math.min(delta / 1000, 1 / 30);
++        const dt = Math.min(this.game.loop.rawDelta, 1000 / 30) / 1000;
+ 
+         const lesson = this.lessons[this.step];
+         if (lesson) {

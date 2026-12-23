@@ -1,0 +1,438 @@
+diff --git a/server/src/sim/cosmetics.ts b/server/src/sim/cosmetics.ts
+index 9da2132..8761c1f 100644
+--- a/server/src/sim/cosmetics.ts
++++ b/server/src/sim/cosmetics.ts
+@@ -8,7 +8,7 @@ export interface SkinDef {
+     id: string;
+     name: string;
+     price: number;
+-    /** Tint of the character. "classic" uses the player's own colour instead. */
++    /** Tint of the character. */
+     color: number;
+     anim?: Anim;
+     /** Second colour for "pulse" and "flash". */
+@@ -27,7 +27,10 @@ export interface RoadDef {
+ }
+ 
+ export const SKINS: SkinDef[] = [
+-    { id: "classic", name: "Classic", price: 0, color: 0xffffff },
++    // Free starters. ("classic" keeps its id so older saves still work.)
++    { id: "classic", name: "Snow", price: 0, color: 0xffffff },
++    { id: "sky", name: "Sky", price: 0, color: 0x6ec6ff },
++    { id: "rose", name: "Rose", price: 0, color: 0xff8fb3 },
+     { id: "crimson", name: "Crimson", price: 200, color: 0xff3b3b },
+     { id: "ocean", name: "Ocean", price: 200, color: 0x2e9bff },
+     { id: "jungle", name: "Jungle", price: 200, color: 0x3ddc84 },
+diff --git a/src/components/Locker.tsx b/src/components/Locker.tsx
+index 4f55c43..b349df6 100644
+--- a/src/components/Locker.tsx
++++ b/src/components/Locker.tsx
+@@ -68,13 +68,12 @@ export default function Locker({ onClose }: { onClose: () => void }) {
+                     const isOwned = owned.includes(item.id);
+                     const isOn = equipped === item.id;
+                     const afford = p.coins >= item.price;
+-                    const isClassic = tab === "skin" && item.id === "classic";
+ 
+                     // What it looks like (animated ones move).
+                     const preview =
+                         tab === "skin"
+                             ? (() => {
+-                                  const c = isClassic ? p.customColor : skinTint(item as (typeof SKINS)[number], t);
++                                  const c = skinTint(item as (typeof SKINS)[number], t);
+                                   return <div className="w-14 h-14 rounded-full border-4 border-white/80" style={{ background: hex(c), boxShadow: `0 0 14px ${hex(c)}` }} />;
+                               })()
+                             : (() => {
+@@ -93,18 +92,6 @@ export default function Locker({ onClose }: { onClose: () => void }) {
+                         <div key={item.id} className={`rounded-xl p-3 flex flex-col items-center gap-2 bg-white/5 border-2 ${isOn ? "border-[#66ff99]" : "border-white/10"}`}>
+                             {preview}
+                             <div className="text-[clamp(12px,1.6vw,16px)]">{item.name}</div>
+-                            {isClassic && (
+-                                <input
+-                                    aria-label="Classic colour"
+-                                    type="color"
+-                                    value={hex(p.customColor)}
+-                                    onChange={(e) => {
+-                                        profile.setCustomColor(parseInt(e.target.value.slice(1), 16));
+-                                        profile.equip("skin", "classic");
+-                                    }}
+-                                    className="w-full h-7 bg-transparent"
+-                                />
+-                            )}
+                             {isOwned ? (
+                                 <button
+                                     disabled={isOn}
+diff --git a/src/components/Menu.tsx b/src/components/Menu.tsx
+index 3938371..3f6fa04 100644
+--- a/src/components/Menu.tsx
++++ b/src/components/Menu.tsx
+@@ -1,99 +1,24 @@
+-import { Sketch } from "@uiw/react-color";
+-import { useEffect, useState } from "react";
++import { useState } from "react";
+ import { EventBus } from "../game/EventBus";
+ import Locker, { CoinChip } from "./Locker";
+ 
+ export default function Menu_Ui() {
+-    const [hex, setHex] = useState("#ffffff");
+-    const [show, setShow] = useState(false);
+     const [locker, setLocker] = useState(false);
+-    // Shrink the colour picker on small screens so it always fits.
+-    const [fit, setFit] = useState(1);
+-    useEffect(() => {
+-        const update = () => {
+-            const panel = Math.min(320, Math.max(140, window.innerWidth * 0.3));
+-            setFit(
+-                Math.max(
+-                    0.5,
+-                    Math.min(
+-                        1,
+-                        (window.innerHeight - 16) / 305,
+-                        (window.innerWidth - panel - 70) / 250,
+-                    ),
+-                ),
+-            );
+-        };
+-        update();
+-        window.addEventListener("resize", update);
+-        return () => window.removeEventListener("resize", update);
+-    }, []);
+-    useEffect(() => {
+-        EventBus.on("change-appearance", () => {
+-            setShow(true);
+-        });
+-        return () => {
+-            EventBus.removeAllListeners("change-appearance");
+-        };
+-    });
+-    useEffect(() => {
+-        EventBus.emit("change-color", hex);
+-    }, [hex]);
+-    const done = () => {
+-        EventBus.emit("color-choosen");
+-        setShow(false);
+-    };
+     return (
+         <div className="absolute left-0 w-full h-full pointer-events-none overflow-hidden">
+             <div className="relative flex flex-col justify-center items-center gap-5 bg-black/50 border-r-4 font-bold text-[clamp(18px,2.6vw,30px)] border-r-[#ffce64] w-[clamp(140px,30%,320px)] h-full pointer-events-auto">
+                 <div className="w-full flex justify-center items-center hover:scale-120">
+-                    <button
+-                        onClick={() => {
+-                            EventBus.emit("play-single");
+-                        }}
+-                    >
+-                        Play
+-                    </button>
++                    <button onClick={() => EventBus.emit("play-single")}>Play</button>
+                 </div>
+-
+                 <div className="w-full flex flex-col justify-center items-center hover:scale-120">
+-                    <button onClick={() => EventBus.emit("play-online")}>
+-                        Online
+-                    </button>
++                    <button onClick={() => EventBus.emit("play-online")}>Online</button>
+                 </div>
+                 <div className="w-full flex flex-col justify-center items-center hover:scale-120">
+-                    <button onClick={() => EventBus.emit("play-friends")}>
+-                        Friends
+-                    </button>
++                    <button onClick={() => EventBus.emit("play-friends")}>Friends</button>
+                 </div>
+                 <div className="w-full flex flex-col justify-center items-center hover:scale-120">
+                     <button onClick={() => setLocker(true)}>Locker</button>
+                 </div>
+-                {show && (
+-                    <div
+-                        className="absolute left-full top-full -translate-y-full"
+-                        style={{
+-                            scale: fit,
+-                            transformOrigin: "bottom left",
+-                            marginBottom: 8,
+-                        }}
+-                    >
+-                        <div className="relative">
+-                            <Sketch
+-                                style={{ marginLeft: 20 }}
+-                                color={hex}
+-                                onChange={(color) => {
+-                                    setHex(color.hex);
+-                                }}
+-                            />
+-                            <button
+-                                onClick={done}
+-                                className="absolute left-full -translate-1/2 top-0 text-xs bg-gray-800 py-1 px-2 font-bold rounded-sm"
+-                            >
+-                                Done
+-                            </button>
+-                        </div>
+-                    </div>
+-                )}
+             </div>
+             <CoinChip />
+             {locker && <Locker onClose={() => setLocker(false)} />}
+diff --git a/src/game/profile.ts b/src/game/profile.ts
+index cb179f4..7b8f427 100644
+--- a/src/game/profile.ts
++++ b/src/game/profile.ts
+@@ -11,8 +11,6 @@ export interface ProfileState {
+     ownedRoads: string[];
+     skin: string;
+     road: string;
+-    /** Tint used by the "Classic" skin (the colour picker in the menu). */
+-    customColor: number;
+     lastWinDay: string;
+     wins: number;
+     matches: number;
+@@ -28,11 +26,10 @@ const today = () => new Date().toISOString().slice(0, 10);
+ 
+ const fresh = (): ProfileState => ({
+     coins: 0,
+-    ownedSkins: ["classic"],
++    ownedSkins: SKINS.filter((x) => x.price === 0).map((x) => x.id),
+     ownedRoads: ["ice"],
+     skin: "classic",
+     road: "ice",
+-    customColor: 0xffffff,
+     lastWinDay: "",
+     wins: 0,
+     matches: 0,
+@@ -44,7 +41,7 @@ function load(): ProfileState {
+         if (raw && typeof raw === "object") {
+             const s = { ...fresh(), ...raw } as ProfileState;
+             // Never trust what is stored: keep only things that exist.
+-            s.ownedSkins = [...new Set(["classic", ...s.ownedSkins.filter((id) => findSkin(id))])];
++            s.ownedSkins = [...new Set([...fresh().ownedSkins, ...s.ownedSkins.filter((id) => findSkin(id))])];
+             s.ownedRoads = [...new Set(["ice", ...s.ownedRoads.filter((id) => findRoad(id))])];
+             if (!s.ownedSkins.includes(s.skin)) s.skin = "classic";
+             if (!s.ownedRoads.includes(s.road)) s.road = "ice";
+@@ -99,10 +96,6 @@ class Profile {
+         return true;
+     }
+ 
+-    setCustomColor(color: number) {
+-        this.set({ customColor: color });
+-    }
+-
+     /** Coins for a finished match. Call once per match. */
+     award({ won, kills, vsBot }: { won: boolean; kills: number; vsBot: boolean }): Reward {
+         const lines: string[] = [];
+@@ -146,7 +139,7 @@ class Profile {
+     /** Tint of the equipped skin at time `t` (seconds), or of a skin being previewed. */
+     tint(t: number, skinId = this.state.skin) {
+         const def = findSkin(skinId) ?? SKINS[0];
+-        return def.id === "classic" ? this.state.customColor : skinTint(def, t);
++        return skinTint(def, t);
+     }
+ }
+ 
+diff --git a/src/game/scenes/Menu.ts b/src/game/scenes/Menu.ts
+index ba37b3c..433bda7 100644
+--- a/src/game/scenes/Menu.ts
++++ b/src/game/scenes/Menu.ts
+@@ -11,21 +11,15 @@ import { Clouds, WarHaze, Weather } from "../game-objects/Environment";
+ const MAP_W = 640;
+ const MAP_H = 480;
+ const MAP_Y = 100;
+-/** The colour picker is about this wide (CSS pixels) next to the panel. */
+-const PICKER_W = 260;
+-
+ /** Width of the Play / Online panel. Must match the CSS in components/Menu.tsx. */
+ const panelWidth = (screenW: number) => PMath.Clamp(screenW * 0.3, 140, 320);
+ 
+ export class Menu extends Scene {
+     rockets: RocketManager;
+     p: Player;
+-    color = 0xffffff;
+     sky: GameObjects.Sky;
+     /** What the camera looks at: a world point (shown in the middle of the free area) and the zoom. */
+     private view = { x: 0, y: 0, z: 1 };
+-    /** True while the colour picker is open. */
+-    private editing = false;
+     clouds: Clouds;
+     weather: Weather;
+     haze: WarHaze;
+@@ -52,46 +46,11 @@ export class Menu extends Scene {
+         sky.smoothness = 1;
+         this.rockets = new RocketManager(this, world);
+         const make = (x: number, y: number, color: number) => {
+-            const box = this.add.container(x + 50, y - 128);
+-            const img = this.add
+-                .image(0, 0, "box")
+-                .setDisplaySize(196, 196)
+-                .setInteractive();
+-            const t1 = this.add
+-                .text(0, -20, `Change`, {
+-                    color: "black",
+-                    fontStyle: "bold",
+-                })
+-                .setOrigin(0.5);
+-            const t2 = this.add
+-                .text(0, 0, `Appearance`, {
+-                    color: "black",
+-                    fontStyle: "bold",
+-                })
+-                .setOrigin(0.5);
+-            box.add([img, t1, t2]);
+-            this.p = new Player(
+-                this,
+-                world,
+-                new GlideRoadBuilder(this, world),
+-                x,
+-                y,
+-                {
+-                    rockets: this.rockets,
+-                    color,
+-                },
+-            );
+-            this.p.sprite.play("idle").faceLeft();
+-            this.tweens.add({
+-                targets: box,
+-                scale: 1.1,
+-                yoyo: true,
+-                repeat: -1,
+-                duration: 1500,
+-            });
+-            img.on("pointerdown", () => {
+-                this.change(this.p);
++            this.p = new Player(this, world, new GlideRoadBuilder(this, world), x, y, {
++                rockets: this.rockets,
++                color,
+             });
++            this.p.sprite.play("idle").faceLeft();
+         };
+ 
+         const map = this.add.tilemap("menu_map");
+@@ -116,15 +75,6 @@ export class Menu extends Scene {
+             startMusic();
+         }
+ 
+-        EventBus.on("change-color", (color: string) => {
+-            const number = color.replace("#", "0x");
+-            this.color = Number(number);
+-            profile.setCustomColor(this.color);
+-        });
+-        EventBus.on("color-choosen", () => {
+-            profile.equip("skin", "classic");
+-            this.release();
+-        });
+         EventBus.on("play-single", () => {
+             this.scene.start("Game", { color: profile.tint(0) });
+         });
+@@ -134,7 +84,6 @@ export class Menu extends Scene {
+         EventBus.on("play-friends", () => {
+             this.scene.start("Multiplayer", { color: profile.tint(0), friends: true });
+         });
+-        this.editing = false;
+         this.scale.on("resize", this.layout, this);
+         this.layout();
+ 
+@@ -142,8 +91,6 @@ export class Menu extends Scene {
+             this.scale.off("resize", this.layout, this);
+             this.sound.off("unlocked", startMusic); // the leftover listener
+             this.sound.stopByKey("menu-music");
+-            EventBus.removeAllListeners("change-color");
+-            EventBus.removeAllListeners("color-choosen");
+             EventBus.removeAllListeners("play-single");
+             EventBus.removeAllListeners("play-online");
+             EventBus.removeAllListeners("play-friends");
+@@ -171,10 +118,9 @@ export class Menu extends Scene {
+      * Where the camera should look for the current screen size.
+      * The whole map fits in the free area next to the panel (never smaller
+      * than a readable minimum, so on a phone you see the character and its
+-     * part of the map). With `editing` it zooms in on the character, clear of
+-     * the colour picker.
++     * part of the map).
+      */
+-    private target(editing: boolean) {
++    private target() {
+         const W = this.scale.width;
+         const H = this.scale.height;
+         const panel = panelWidth(W);
+@@ -184,35 +130,14 @@ export class Menu extends Scene {
+         z = Math.max(z, 0.7); // but on a small screen show part of it, not a tiny map
+         z = Math.min(z, 2.5);
+ 
+-        if (!editing) {
+-            // Whole map fits: pin its right edge to the right edge of the screen
+-            // (no gap). Otherwise show the left part, with the character in view.
+-            const vw = availW / z; // world width of the free area
+-            const x =
+-                vw >= MAP_W ? MAP_W - vw / 2 : Math.min(MAP_W / 2, vw / 2 + 20);
+-            // The scene spans y = 0 (top of the speech bubble) to MAP_Y + MAP_H.
+-            // If it doesn't all fit, keep the top (bubble and character) in view.
+-            const sceneH = MAP_Y + MAP_H;
+-            const y = Math.min(sceneH / 2, H / z / 2);
+-            return { x, y, z };
+-        }
+-
+-        // Zoom in on the character, away from the colour picker.
+-        const zoom = z * 1.5;
+-        const px = this.p.body.x;
+-        const py = this.p.body.y;
+-        const narrow = availW < PICKER_W + 120;
+-        // Narrow (phone upright): picker is below, so put the character high
+-        // and a bit left, which leaves room for its speech bubble on the right.
+-        const screenX = narrow
+-            ? panel + availW * 0.3
+-            : panel + PICKER_W + (availW - PICKER_W) / 2;
+-        const screenY = narrow ? H * 0.3 : H * 0.4;
+-        return {
+-            x: px - (screenX - (panel + availW / 2)) / zoom,
+-            y: py - (screenY - H / 2) / zoom,
+-            z: zoom,
+-        };
++        // Whole map fits: pin its right edge to the right edge of the screen
++        // (no gap). Otherwise show the left part, with the character in view.
++        const vw = availW / z; // world width of the free area
++        const x = vw >= MAP_W ? MAP_W - vw / 2 : Math.min(MAP_W / 2, vw / 2 + 20);
++        // If the scene doesn't all fit, keep the top (the character) in view.
++        const sceneH = MAP_Y + MAP_H;
++        const y = Math.min(sceneH / 2, H / z / 2);
++        return { x, y, z };
+     }
+ 
+     /** Point the camera at the view; its x/y lands in the middle of the free area. */
+@@ -226,30 +151,7 @@ export class Menu extends Scene {
+     /** Runs at the start and whenever the screen size or orientation changes. */
+     private layout() {
+         this.tweens.killTweensOf(this.view);
+-        this.view = this.target(this.editing);
++        this.view = this.target();
+         this.apply();
+     }
+-
+-    private moveTo(editing: boolean, onComplete?: () => void) {
+-        this.editing = editing;
+-        const to = this.target(editing);
+-        this.tweens.killTweensOf(this.view);
+-        this.tweens.add({
+-            targets: this.view,
+-            x: to.x,
+-            y: to.y,
+-            z: to.z,
+-            duration: 500,
+-            onUpdate: () => this.apply(),
+-            onComplete,
+-        });
+-    }
+-
+-    change(_p: Player) {
+-        this.moveTo(true, () => EventBus.emit("change-appearance"));
+-    }
+-
+-    release() {
+-        this.moveTo(false);
+-    }
+ }
+diff --git a/src/game/scenes/Multiplayer.ts b/src/game/scenes/Multiplayer.ts
+index 9df1e1d..cd553f3 100644
+--- a/src/game/scenes/Multiplayer.ts
++++ b/src/game/scenes/Multiplayer.ts
+@@ -329,7 +329,7 @@ export class Multiplayer extends Scene {
+                 state.y = PMath.Linear(view.body.y, s.y, smooth);
+             }
+             const skin = s.skin ? findSkin(s.skin) : undefined;
+-            view.setTint(skin && skin.id !== "classic" ? skinTint(skin, this.time.now / 1000) : s.color);
++            view.setTint(skin ? skinTint(skin, this.time.now / 1000) : s.color);
+             view.update(state, label);
+         }
+         for (const [id, view] of this.views) {

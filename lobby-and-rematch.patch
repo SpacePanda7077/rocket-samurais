@@ -1,0 +1,432 @@
+diff --git a/server/src/rooms/GameRoom.ts b/server/src/rooms/GameRoom.ts
+index 79e0fe4..8c2a9af 100644
+--- a/server/src/rooms/GameRoom.ts
++++ b/server/src/rooms/GameRoom.ts
+@@ -10,7 +10,7 @@ const MAP: TiledMap = JSON.parse(
+     readFileSync(new URL("../../assets/fez.json", import.meta.url), "utf8"),
+ );
+ const TICK_RATE = 60;
+-const REMATCH_DELAY = 8; // seconds on the end screen
++const SEARCH_SECONDS = 15; // how long to wait for a second player before adding a bot
+ 
+ /** Never trust numbers from a client. */
+ /** One client's input stream. */
+@@ -36,11 +36,17 @@ export class GameRoom extends Room {
+     private links = new Map<string, Link>();
+     private colors = new Map<string, number>();
+     private withBot = true;
+-    private overFor = 0;
++    private searchSeconds = SEARCH_SECONDS;
++    private botMatch = false;
++    private matchSeconds = 120;
+     private ticks = 0;
+ 
+-    async onCreate(options: { bot?: boolean } = {}) {
++    async onCreate(options: { bot?: boolean; searchSeconds?: number; matchSeconds?: number } = {}) {
+         this.withBot = options.bot !== false;
++        this.searchSeconds = num(options.searchSeconds, SEARCH_SECONDS);
++        this.matchSeconds = num(options.matchSeconds, 120);
++        this.state.phase = "searching";
++        this.state.searchLeft = this.searchSeconds;
+         await initRapier();
+ 
+         // One "input" per client tick, numbered with seq. Coordinates are world space.
+@@ -65,59 +71,101 @@ export class GameRoom extends Room {
+             });
+         });
+ 
++        // Both players have to press "play again" before a rematch starts.
++        this.onMessage("rematch", (client) => {
++            if (this.state.phase !== "over") return;
++            const mine = this.state.players.get(client.sessionId);
++            if (mine) mine.ready = true;
++            const humans = [...this.state.players].filter(([id]) => id !== "bot");
++            if (humans.some(([, p]) => !p.ready)) return;
++            if (this.clients.length === 2) this.startMatch(false);
++            else if (this.botMatch) this.startMatch(true);
++            else this.enterSearching();
++        });
++
+         this.setFixedTimestep(({ dt }) => this.tick(dt), TICK_RATE);
+     }
+ 
+     onJoin(client: Client, options: { color?: number } = {}) {
+         this.links.set(client.sessionId, { queue: [], ack: 0, starved: 0, credit: 0 });
+         this.colors.set(client.sessionId, num(options.color, 0xffffff));
+-        this.restart([...this.clients.map((c) => c.sessionId), client.sessionId]);
++        if (this.clients.length >= 2) this.startMatch(false);
++        else this.enterSearching();
+     }
+ 
+     onLeave(client: Client) {
+         this.links.delete(client.sessionId);
+-        this.restart(
+-            this.clients.map((c) => c.sessionId).filter((id) => id !== client.sessionId),
+-        );
++        this.inputsReset();
++        // Whoever is left goes back to waiting for a new opponent.
++        if (this.clients.length > 0) {
++            this.broadcast("opponentLeft");
++            this.enterSearching();
++        }
+     }
+ 
+     onDispose() {
+         this.game?.destroy();
+     }
+ 
+-    /** A new match whenever the line-up changes (and for rematches). */
+-    private restart(ids: string[]) {
+-        const entrants: Entrant[] = [...new Set(ids)].map((id) => ({ id }));
+-        if (entrants.length === 1 && this.withBot) entrants.push({ id: "bot", bot: true });
++    private inputsReset() {
++        for (const link of this.links.values()) link.queue = [];
++    }
++
++    /** Nobody to play yet: show the countdown, then bring in a bot. */
++    private enterSearching() {
++        this.game?.destroy();
++        this.game = undefined;
++        this.botMatch = false;
++        this.state.players.clear();
++        this.state.rockets.clear();
++        this.state.pickups.clear();
++        this.state.over = false;
++        this.state.phase = "searching";
++        this.state.searchLeft = this.searchSeconds;
++        this.unlock();
++    }
++
++    private startMatch(withBot: boolean) {
++        const entrants: Entrant[] = this.clients.map((c) => ({ id: c.sessionId }));
++        if (withBot) entrants.push({ id: "bot", bot: true });
++        this.botMatch = withBot;
++        // A match against a bot isn't open to newcomers; they get their own room.
++        if (withBot) this.lock();
+ 
+         this.game?.destroy();
+-        this.game = entrants.length ? new GameWorld(MAP, entrants) : undefined;
+-        this.overFor = 0;
++        this.game = new GameWorld(MAP, entrants, this.matchSeconds);
++        this.inputsReset();
+         this.state.match = (this.state.match || 0) + 1;
+-        for (const link of this.links.values()) link.queue = [];
++        this.state.phase = "playing";
++        this.state.over = false;
+ 
+         this.state.players.clear();
+         this.state.rockets.clear();
+         this.state.pickups.clear();
+         for (const e of entrants) {
+             const color = this.colors.get(e.id) ?? 0x3355ff;
+-            this.state.players.set(e.id, new PlayerState().assign({ color }));
++            this.state.players.set(e.id, new PlayerState().assign({ color, ready: false }));
+         }
+-        for (const p of this.game?.pickups.pickups ?? []) {
++        for (const p of this.game.pickups.pickups) {
+             this.state.pickups.push(new PickupState().assign({ x: p.x, y: p.y, active: true }));
+         }
+-        if (this.game) this.sync(this.game);
++        this.sync(this.game);
+     }
+ 
+     private tick(dt: number) {
++        if (this.state.phase === "searching") {
++            this.state.searchLeft = Math.max(0, this.state.searchLeft - dt);
++            if (this.state.searchLeft === 0 && this.withBot && this.clients.length === 1) {
++                this.startMatch(true);
++            }
++            return;
++        }
+         const game = this.game;
+         if (!game) return;
+-
+         if (game.over) {
+-            this.overFor += dt;
+-            if (this.overFor >= REMATCH_DELAY) {
+-                this.restart(this.clients.map((c) => c.sessionId));
+-            }
++            this.state.phase = "over";
++            this.state.over = true;
++            this.state.timeLeft = 0;
+             return;
+         }
+ 
+diff --git a/server/src/rooms/schema.ts b/server/src/rooms/schema.ts
+index 735d3c1..cdea4f0 100644
+--- a/server/src/rooms/schema.ts
++++ b/server/src/rooms/schema.ts
+@@ -19,6 +19,8 @@ export const PlayerState = schema({
+     road: t.string(),
+     items: t.array("string"),
+     score: t.number(),
++    /** Pressed "play again" on the end screen. */
++    ready: t.boolean(),
+ }, "PlayerState");
+ 
+ export const RocketState = schema({
+@@ -40,6 +42,10 @@ export const GameState = schema({
+     pickups: t.array(PickupState),
+     timeLeft: t.number(),
+     over: t.boolean(),
++    /** "searching" (waiting for an opponent), "playing" or "over". */
++    phase: t.string(),
++    /** Seconds until a bot is added while searching. */
++    searchLeft: t.number(),
+     /** Goes up every time a new match starts. */
+     match: t.number(),
+ }, "GameState");
+diff --git a/server/test/predict.test.ts b/server/test/predict.test.ts
+index 59c360f..ea35681 100644
+--- a/server/test/predict.test.ts
++++ b/server/test/predict.test.ts
+@@ -10,7 +10,12 @@ const map = JSON.parse(readFileSync("assets/fez.json", "utf8"));
+ const LAG = Number(process.env.LAG ?? 60); // one way, ms
+ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+ 
+-const room = await new Client(`ws://localhost:${process.env.PORT ?? 2567}`).joinOrCreate<any>("rocket", { bot: false });
++const room = await new Client(`ws://localhost:${process.env.PORT ?? 2567}`).joinOrCreate<any>("rocket", { searchSeconds: 0.2 }); // alone: a bot arrives after 0.2 s
++// NOBOT=1: an idle second player instead of a bot, so nobody shoots us.
++if (process.env.NOBOT) {
++    const idle = await new Client(`ws://localhost:${process.env.PORT ?? 2567}`).joinById<any>(room.roomId);
++    idle.onMessage("events", () => {}); idle.onMessage("me", () => {});
++}
+ const net = new Prediction(map, room.sessionId);
+ const corrections: number[] = [];
+ room.onMessage("events", () => {});
+diff --git a/server/test/room.test.ts b/server/test/room.test.ts
+index a693948..a93cf64 100644
+--- a/server/test/room.test.ts
++++ b/server/test/room.test.ts
+@@ -1,33 +1,53 @@
+-// Start the server first (npm start), then: npm run test:room
++// Start the server first (PORT=... to use another port), then: npm run test:room
+ import assert from "node:assert/strict";
+ import { Client } from "@colyseus/sdk";
+ 
+ const client = new Client(`ws://localhost:${process.env.PORT ?? 2567}`);
+ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
++const quiet = (room: any) => { room.onMessage("events", () => {}); room.onMessage("me", () => {}); room.onMessage("opponentLeft", () => {}); return room; };
++const humans = (room: any) => [...room.state.players.keys()].filter((id: string) => id !== "bot");
+ 
+-const room = await client.joinOrCreate<any>("rocket");
+-let roads = 0;
+-room.onMessage("roads", () => roads++);
+-room.onMessage("events", () => {});
+-await wait(1500);
+-assert.equal(room.state.players.size, 2, "you + bot");
++// 1. Alone: wait for an opponent first, and only get a bot when the timer runs out.
++const solo = quiet(await client.joinOrCreate<any>("rocket", { searchSeconds: 2 }));
++await wait(600);
++assert.equal(solo.state.phase, "searching");
++assert.equal(solo.state.players.size, 0, "nothing is simulated while searching");
++assert.ok(solo.state.searchLeft > 0.5 && solo.state.searchLeft < 2);
++await wait(2000);
++assert.equal(solo.state.phase, "playing");
++assert.ok(solo.state.players.has("bot"), "bot joined when the timer ended");
++await solo.leave();
+ 
+-const me = () => room.state.players.get(room.sessionId)!;
+-const startX = me().x;
+-room.send("input", { horizontal: 1, aimX: startX + 500, aimY: me().y });
++// 2. Two people: a real match starts at once, no bot. Rematch needs BOTH of them.
++const opts = { searchSeconds: 30, matchSeconds: 2 };
++const a = quiet(await client.create<any>("rocket", opts));
++await wait(300);
++assert.equal(a.state.phase, "searching");
++const b = quiet(await client.joinById<any>(a.roomId));
+ await wait(500);
+-assert.ok(me().x > startX + 30, "moved");
++assert.equal(a.state.phase, "playing");
++assert.equal(a.state.players.size, 2);
++assert.ok(!a.state.players.has("bot"));
++const match = a.state.match;
++await wait(2500);
++assert.equal(a.state.phase, "over");
+ 
+-const second = await client.joinById(room.roomId);
+-second.onMessage("roads", () => {});
+-second.onMessage("events", () => {});
+-await wait(800);
+-assert.equal(room.state.players.size, 2);
+-assert.ok(!room.state.players.has("bot"), "bot replaced");
+-assert.ok(roads > 0);
+-await second.leave();
++a.send("rematch");
++await wait(300);
++assert.equal(a.state.phase, "over", "one player cannot start the rematch alone");
++assert.equal(a.state.players.get(a.sessionId).ready, true);
++await wait(9000); // the old build restarted by itself after 8 s
++assert.equal(b.state.phase, "over", "no automatic restart for the other player");
++b.send("rematch");
+ await wait(500);
+-assert.ok(room.state.players.has("bot"), "bot is back");
+-await room.leave();
++assert.equal(a.state.phase, "playing");
++assert.equal(a.state.match, match + 1);
++assert.equal(a.state.players.get(a.sessionId).ready, false);
++
++// 3. If one leaves, the other goes back to searching.
++await b.leave();
++await wait(400);
++assert.equal(a.state.phase, "searching");
++await a.leave();
+ console.log("room OK");
+ process.exit(0);
+diff --git a/src/game/game-objects/MatchHud.ts b/src/game/game-objects/MatchHud.ts
+index c3f88dc..1579b6c 100644
+--- a/src/game/game-objects/MatchHud.ts
++++ b/src/game/game-objects/MatchHud.ts
+@@ -152,6 +152,11 @@ export class MatchHud {
+         }
+     }
+ 
++    /** Change the text of the end-screen "play again" button. */
++    setAgainLabel(text: string) {
++        if (this.over) this.againText.setText(text);
++    }
++
+     /** Where the two end-screen buttons sit, in screen pixels. */
+     private buttons() {
+         const cam = this.scene.cameras.main;
+diff --git a/src/game/scenes/Multiplayer.ts b/src/game/scenes/Multiplayer.ts
+index 4f260ca..3604d2c 100644
+--- a/src/game/scenes/Multiplayer.ts
++++ b/src/game/scenes/Multiplayer.ts
+@@ -26,7 +26,8 @@ export class Multiplayer extends Scene {
+     private rockets = new Map<string, GameObjects.Rectangle>();
+     private boxes: GameObjects.Rectangle[] = [];
+     private roads: GameObjects.Graphics;
+-    private hud: MatchHud;
++    private hud?: MatchHud;
++    private search: GameObjects.Text;
+     private fx: RocketManager;
+     private gameCamera: GameCamera;
+     private sky: Phaser.GameObjects.Sky;
+@@ -83,6 +84,19 @@ export class Multiplayer extends Scene {
+             .text(20, 20, "Connecting...", { fontFamily: "monospace", fontSize: "18px", backgroundColor: "#000000aa" })
+             .setScrollFactor(0)
+             .setDepth(3000);
++        this.search = this.add
++            .text(0, 0, "", {
++                fontFamily: "monospace",
++                fontSize: "28px",
++                align: "center",
++                color: "#ffffff",
++                backgroundColor: "#000000bb",
++                padding: { x: 24, y: 16 },
++            })
++            .setOrigin(0.5)
++            .setScrollFactor(0)
++            .setDepth(3000)
++            .setVisible(false);
+         this.input.keyboard?.on("keydown-ESC", () => this.scene.start("Menu"));
+ 
+         const music = () => {
+@@ -120,11 +134,13 @@ export class Multiplayer extends Scene {
+             this.controls = MobileControls.isTouchDevice()
+                 ? new MobileControls(this, net.player as any)
+                 : new PlayerInput(this);
+-            this.hud = this.makeHud();
+-            this.gameCamera.follow(() => (net.player.isDead ? null : net.renderPos(this.alpha)));
++            room.onMessage("opponentLeft", () => {});
++            this.gameCamera.follow(() =>
++                room.state.phase === "playing" && !net.player.isDead ? net.renderPos(this.alpha) : null,
++            );
+             this.gameCamera.addTarget(() => {
+-                const other = [...room.state.players?.entries() ?? []].find(([id]) => id !== room.sessionId)?.[1] as any;
+-                return other && !other.dead ? other : null;
++                const other = [...(room.state.players?.entries() ?? [])].find(([id]) => id !== room.sessionId)?.[1] as any;
++                return room.state.phase === "playing" && other && !other.dead ? other : null;
+             });
+             this.status.setVisible(false);
+         } catch (error) {
+@@ -136,7 +152,8 @@ export class Multiplayer extends Scene {
+     private makeHud() {
+         return new MatchHud(this, {
+             botName: "THEM",
+-            // The server starts the rematch by itself.
++            // A rematch starts when both players have pressed this.
++            onRestart: () => this.room?.send("rematch"),
+             onMenu: () => this.scene.start("Menu"),
+         });
+     }
+@@ -145,6 +162,8 @@ export class Multiplayer extends Scene {
+         const { room, net } = this;
+         if (!room || !net || !room.state.players) return;
+         const dt = Math.min(this.game.loop.rawDelta, 100) / 1000;
++        const phase: string = room.state.phase;
++        this.showSearch(phase);
+ 
+         const input = this.controls.read();
+         this.jumpQueued ||= input.jump;
+@@ -152,7 +171,7 @@ export class Multiplayer extends Scene {
+ 
+         // Fixed 60 Hz: one input sent and one predicted step per tick.
+         this.acc = Math.min(this.acc + dt, 0.1);
+-        while (this.acc >= DT && net.ready) {
++        while (this.acc >= DT && net.ready && phase === "playing") {
+             this.acc -= DT;
+             const tick = { ...input, jump: this.jumpQueued, isShooting: this.shootQueued };
+             this.jumpQueued = this.shootQueued = false;
+@@ -261,20 +280,55 @@ export class Multiplayer extends Scene {
+             this.boxes[i].setPosition(p.x, p.y).setVisible(p.active).setAngle(Math.sin(this.time.now / 250) * 12);
+         });
+ 
+-        // New match on the server: fresh end screen state.
+-        if (this.hud.over && !state.over) {
+-            this.hud.destroy();
++        // The scoreboard only exists while a match is on (or just finished).
++        if (state.phase === "searching") {
++            this.hud?.destroy();
++            this.hud = undefined;
++            return;
++        }
++        if (!this.hud || (this.hud.over && state.phase === "playing")) {
++            this.hud?.destroy();
+             this.hud = this.makeHud();
+         }
+         let mine = 0;
+         let theirs = 0;
++        let opponentHuman = false;
++        let opponentReady = false;
++        let iAmReady = false;
+         for (const [id, p] of state.players) {
+-            if (id === this.room!.sessionId) mine = p.score;
+-            else theirs = p.score;
++            if (id === this.room!.sessionId) {
++                mine = p.score;
++                iAmReady = p.ready;
++            } else {
++                theirs = p.score;
++                opponentHuman = id !== "bot";
++                opponentReady = p.ready;
++            }
+         }
+         this.hud.scores = { player: mine, bot: theirs };
+         this.hud.timeLeft = state.timeLeft;
+         this.hud.update(dt);
++
++        if (opponentHuman) {
++            const count = Number(iAmReady) + Number(opponentReady);
++            this.hud.setAgainLabel(iAmReady ? `WAITING ${count}/2` : `PLAY AGAIN ${count}/2`);
++        }
++    }
++
++    /** "Looking for an opponent" screen, with the countdown to a bot. */
++    private showSearch(phase: string) {
++        const searching = phase === "searching";
++        this.search.setVisible(searching);
++        if (!searching) return;
++        const cam = this.cameras.main;
++        const left = Math.ceil(this.room!.state.searchLeft);
++        this.search
++            .setPosition(cam.width / 2, cam.height / 2)
++            .setText(
++                `LOOKING FOR AN OPPONENT...\n\n${
++                    left > 0 ? `A BOT JOINS IN ${left}` : "STARTING..."
++                }\n\nESC TO CANCEL`,
++            );
+     }
+ 
+     private drawRoads() {
