@@ -26,6 +26,7 @@ interface Link {
     credit: number;
 }
 const MAX_QUEUE = 30;
+const KEEP_QUEUE = 4; // about 65 ms of slack for jitter
 
 const num = (v: unknown, fallback = 0) =>
     typeof v === "number" && Number.isFinite(v) ? v : fallback;
@@ -195,6 +196,15 @@ export class GameRoom extends Room {
 
         const inputs = new Map<string, FullInput | null>();
         for (const [id, link] of this.links) {
+            // Don't let inputs pile up, or every one after them arrives late.
+            // Old ones are skipped, never played faster; presses carry over.
+            while (link.queue.length > KEEP_QUEUE) {
+                const old = link.queue.shift()!.input;
+                const keep = link.queue[0].input;
+                keep.jump ||= old.jump;
+                keep.isShooting ||= old.isShooting;
+                keep.useItemSlot ??= old.useItemSlot;
+            }
             const next = link.queue.shift();
             if (next) {
                 link.ack = next.seq;
